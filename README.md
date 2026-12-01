@@ -11,8 +11,17 @@
 ## 安裝
 
 ```bash
-uv tool install --editable /home/yyuan/Projects/gflowmusic-cli
+uv tool install git+https://github.com/workingyuanyuan/gflowmusic-cli
 ```
+
+或從本機原始碼安裝（改了程式碼立即生效）：
+
+```bash
+git clone https://github.com/workingyuanyuan/gflowmusic-cli && uv tool install --editable ./gflowmusic-cli
+```
+
+`auth bootstrap` 是為作者的環境寫的：它假設本機有 `agent-chrome` 啟動指令與
+`~/.local/share/agent-browser/g<n>` 的 Chrome 設定檔配置。環境不同時需要自行調整 `bootstrap.py`。
 
 開發時在專案內執行即可：
 
