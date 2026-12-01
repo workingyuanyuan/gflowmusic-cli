@@ -50,7 +50,9 @@ add no batch loops or account rotation.
 - **Update 2026-12-01 (CLI verified live on g1).** `auth bootstrap`, token refresh, every read endpoint, `gen` (two takes, 55 s,
   10 credits), `follow` (one instrumental take, 5 credits), Ctrl-C right after the job was accepted followed by `resume`
   (the stream replayed from the saved cursor; one job, one conversation, no second charge) all worked. A follow-up that asks
-  for one version makes one take, so do not assume two.
+  for one version makes one take, so do not assume two. Later the same day: `--instrumental` (one take, `[Instrumental]`),
+  `--lyrics-file` with `Lyria 3 Pro` (the supplied lines came back word for word), m4a download, and a 30 s `--timeout`
+  followed by `resume` (two takes, one conversation) also worked.
 
 ## 2. HTTP rules
 

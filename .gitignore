@@ -12,3 +12,5 @@ session.json
 *.m4a
 *.wav
 *.part
+songs/
+livetest/

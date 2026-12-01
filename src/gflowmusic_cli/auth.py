@@ -210,14 +210,28 @@ class SessionStore:
             follow_redirects=False,
         )
 
-    def _post_refresh(self, http: httpx.Client, anon: str, refresh_token: str) -> httpx.Response:
+    @staticmethod
+    def _send(http: httpx.Client, request: httpx.Request, refused: str, *, redirects: bool) -> httpx.Response:
+        """Send *request*; a 403 is raised from the status line, before any body is read."""
+        response = http.send(request, stream=True, follow_redirects=redirects)
         try:
-            return http.post(
-                f"{SUPABASE_URL}/auth/v1/token",
-                params={"grant_type": "refresh_token"},
-                headers={"apikey": anon, "content-type": "application/json"},
-                json={"refresh_token": refresh_token},
-            )
+            if response.status_code == 403:
+                raise ForbiddenError(refused, status=403)
+            response.read()
+        finally:
+            response.close()
+        return response
+
+    def _post_refresh(self, http: httpx.Client, anon: str, refresh_token: str) -> httpx.Response:
+        request = http.build_request(
+            "POST",
+            f"{SUPABASE_URL}/auth/v1/token",
+            params={"grant_type": "refresh_token"},
+            headers={"apikey": anon, "content-type": "application/json"},
+            json={"refresh_token": refresh_token},
+        )
+        try:
+            return self._send(http, request, "Supabase refused the token refresh.", redirects=False)
         except httpx.HTTPError as exc:
             raise NetworkError(
                 f"Token refresh failed: {type(exc).__name__}.",
@@ -234,8 +248,6 @@ class SessionStore:
                 # looked at, so sending the same refresh token again is safe.
                 anon = self.anon_key(http, rescrape=True)
                 response = self._post_refresh(http, anon, session.refresh_token)
-        if response.status_code == 403:
-            raise ForbiddenError("Supabase refused the token refresh.", status=403)
         if response.status_code == 429:
             raise RateLimitError("Supabase rate-limited the token refresh.", status=429)
         if response.status_code in (400, 401):
@@ -269,17 +281,15 @@ class SessionStore:
 
     def _scrape_anon_key(self, http: httpx.Client) -> str:
         try:
-            home = http.get(f"{SITE_URL}/", follow_redirects=True)
-            if home.status_code == 403:
-                raise ForbiddenError("The Flow Music site refused the request.", status=403)
+            refused = "The Flow Music site refused the request."
+            home = self._send(http, http.build_request("GET", f"{SITE_URL}/"), refused, redirects=True)
             home.raise_for_status()
             paths = list(dict.fromkeys(_SCRIPT_SRC.findall(home.text)))
             # The key lives in the _app bundle; look there first, then in the rest.
             paths.sort(key=lambda p: "/pages/_app-" not in p)
             for path in paths[:_MAX_BUNDLES]:
-                bundle = http.get(f"{SITE_URL}{path}", follow_redirects=True)
-                if bundle.status_code == 403:
-                    raise ForbiddenError("The Flow Music site refused the request.", status=403)
+                request = http.build_request("GET", f"{SITE_URL}{path}")
+                bundle = self._send(http, request, refused, redirects=True)
                 if bundle.status_code != 200:
                     continue
                 key = find_anon_key(bundle.text)

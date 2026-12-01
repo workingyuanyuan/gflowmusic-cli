@@ -24,7 +24,14 @@ def invoke(fake, store, monkeypatch, tmp_path):
     monkeypatch.setattr(cli_module, "make_store", lambda: SessionStore(transport=fake.transport))
     monkeypatch.setattr(cli_module, "make_client", make_client)
     monkeypatch.setattr(
-        cli_module, "make_runner", lambda quiet: Runner(make_client(), RunStore(), sleep=lambda _s: None)
+        cli_module,
+        "make_runner",
+        lambda quiet: Runner(
+            make_client(),
+            RunStore(),
+            sleep=lambda _s: None,
+            progress=lambda message: cli_module.out.progress(message, quiet=quiet),
+        ),
     )
     monkeypatch.setattr(cli_module.time, "sleep", lambda _s: None)
     monkeypatch.chdir(tmp_path)
@@ -203,6 +210,16 @@ def test_clip_reports_ids_the_api_answers_with_null(invoke, fake):
     assert [c["clip_id"] for c in payload["clips"]] == [CLIP_A]
 
 
+def test_text_output_names_missing_clips_and_lists_conversations(invoke, fake):
+    fake.unknown_clips = {CLIP_B}
+    code, stdout, _ = invoke("clip", CLIP_A, CLIP_B, "-o", "text")
+    assert code == 0 and f"missing: {CLIP_B}" in stdout
+    row = {"id": "conv-1", "created_at": "2026-12-01T00:00:00Z", "title": "Paper Boat"}
+    fake.overrides[("GET", "/__api/conversations")] = lambda _r: httpx.Response(200, json=[row])
+    code, stdout, _ = invoke("conversations", "-o", "text")
+    assert code == 0 and stdout.strip() == "conv-1  2026-12-01T00:00:00Z  Paper Boat"
+
+
 def test_clip_fails_when_no_id_is_known(invoke, fake):
     fake.unknown_clips = {CLIP_A}
     code, stdout, _ = invoke("clip", CLIP_A)
@@ -225,7 +242,10 @@ def test_auth_status_and_refresh(invoke, fake):
 def test_progress_goes_to_stderr_and_quiet_silences_it(invoke, fake):
     _, stdout, stderr = invoke("gen", "a song", "--no-download")
     json.loads(stdout)
-    assert stderr == ""  # the test runner is built without progress
+    assert "job job-1 accepted" in stderr and "take 1 is ready" in stderr
+    _, stdout, stderr = invoke("-q", "gen", "another song", "--no-download")
+    json.loads(stdout)
+    assert stderr == ""
     assert compose_prompt("  hi  ", instrumental=False, lyrics=None) == "hi"
 
 

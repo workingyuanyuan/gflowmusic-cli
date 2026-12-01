@@ -486,7 +486,10 @@ def clip(clip_ids: tuple[str, ...], raw: bool, output_format: str) -> None:
         return {"schema": 1, "status": "ok", "clips": clips, "missing": missing}
 
     def text(payload: dict[str, Any]) -> str:
-        return "\n\n".join(_kv_text(c) for c in payload["clips"]) or "no clips found"
+        blocks = [_kv_text(c) for c in payload["clips"]]
+        if payload["missing"]:
+            blocks.append("missing: " + ", ".join(payload["missing"]))
+        return "\n\n".join(blocks)
 
     out.run_command(output_format, action, text=text)
 
@@ -574,7 +577,12 @@ def conversations(limit: int, offset: int, output_format: str) -> None:
                 "conversations": client.conversations(limit=limit, offset=offset),
             }
 
-    out.run_command(output_format, action, text=lambda p: out.dumps(p["conversations"]))
+    def text(payload: dict[str, Any]) -> str:
+        rows = [c for c in payload["conversations"] if isinstance(c, dict)]
+        lines = [f"{c.get('id')}  {c.get('created_at')}  {c.get('title') or ''}" for c in rows]
+        return "\n".join(lines) or "no conversations"
+
+    out.run_command(output_format, action, text=text)
 
 
 def main() -> None:

@@ -545,8 +545,10 @@ def test_stream_gone_on_resume_but_takes_are_known(client, fake, runs, tmp_path)
         Runner(client, runs, sleep=lambda _s: None).start(request(tmp_path))
     fake.overrides[("GET", "/__api/messages/job-1/stream")] = lambda _r: httpx.Response(404)
     summary = Runner(client, runs, sleep=lambda _s: None).resume(info.value.run_id)
-    assert summary["status"] == "ok" and len(summary["files"]) == 1
+    # The audio is fetched, but a take announced after the cursor could be missing: not "ok".
+    assert summary["status"] == "partial" and len(summary["files"]) == 1
     assert "no longer available" in summary["warnings"][0]
+    assert "could not be confirmed" in summary["remediation_hint"]
 
 
 def test_text_parts_are_joined_in_order(runner, fake, tmp_path):
@@ -568,3 +570,45 @@ def test_download_error_on_a_take_carries_no_run_level_advice(runner, fake, tmp_
     summary = runner.start(request(tmp_path))
     assert set(summary["takes"][1]["download_error"]) == {"title", "detail", "status", "exit_code"}
     assert summary["charged"] == "yes" and summary["next_action"] == "reconcile"
+
+
+@pytest.mark.parametrize("balance", ["NaN", "Infinity", "-inf"])
+def test_a_non_finite_balance_submits_nothing(runner, fake, tmp_path, balance):
+    fake.credits = balance
+    with pytest.raises(WireFormatError):
+        runner.start(request(tmp_path))
+    assert fake.submits == 0
+
+
+def test_a_run_id_that_was_never_sent_can_be_used_again(runner, fake, runs, tmp_path):
+    fake.on_submit = lambda _r: httpx.Response(429)
+    with pytest.raises(RateLimitError):
+        runner.start(request(tmp_path, run_id="again"))
+    assert runs.load("again")["state"] == "rejected"
+    fake.on_submit = None
+    summary = runner.start(request(tmp_path, run_id="again"))
+    assert summary["status"] == "ok" and fake.submits == 2  # the first was refused outright
+
+
+def test_interrupt_while_saving_the_job_id_still_reports_it(client, fake, runs, tmp_path, monkeypatch):
+    real_save, calls = runs.save, []
+
+    def save(record):
+        calls.append(record.get("state"))
+        if record.get("state") == "submitted" and calls.count("submitted") == 1:
+            raise KeyboardInterrupt
+        real_save(record)
+
+    monkeypatch.setattr(runs, "save", save)
+    with pytest.raises(InterruptedRunError) as info:
+        Runner(client, runs, sleep=lambda _s: None).start(request(tmp_path, run_id="held"))
+    assert "--job-id job-1" in info.value.hint and "job-1" in info.value.detail
+    record = runs.load("held")
+    assert record["state"] == "submitted" and record["job_id"] == "job-1" and fake.submits == 1
+
+
+def test_a_finished_operation_without_a_clip_id_is_not_a_success(client, fake, runs, tmp_path):
+    fake.streams = [sse(("conversation_id", {"id": "c"}), song_return(1, OP_A, None), ("final", {}))]
+    fake.op_status[OP_A] = [{"status": "complete", "clip_id": None}]
+    with pytest.raises(GenerationFailedError):
+        Runner(client, runs, sleep=lambda _s: None).start(request(tmp_path))

@@ -78,7 +78,7 @@ CLI 與瀏覽器共用同一條 Supabase refresh token 鏈，而 refresh token �
 | `gflowmusic models` / `conversations` | 模型清單／最近的對話 | 否 |
 
 每個指令都有 `-o json|text`（`gen` / `follow` / `resume` 另有 `id`，逐行印 clip id）；預設 `json`。
-進度訊息走 stderr，`-q` 可關閉。
+進度訊息走 stderr，`gflowmusic -q <指令>` 可關閉。`--timeout` 最小 30 秒；逾時（exit 44）後用 `resume` 接續。
 
 ### 生成
 
@@ -98,7 +98,7 @@ gflowmusic gen "folk ballad, male vocal" --lyrics-file lyrics.txt --run-id balla
 
 - **API 沒有結構化旗標。** `--instrumental` 與 `--lyrics-file` 只是把要求寫進 prompt，由 Producer 代理人
   自行解讀，不保證照做。實際送出的文字會回傳在 `effective_prompt`。兩者不能同時使用。
-- **新歌通常一次生成兩個 take，每個約 5 點**（`follow` 指定只要一個版本時會只有一個）。 `--download-limit 1` 只少下載，**不會少扣點**；JSON 的
+- **新歌通常一次生成兩個 take，每個約 5 點**（純音樂 prompt 或 `follow` 指定只要一個版本時常只有一個）。 `--download-limit 1` 只少下載，**不會少扣點**；JSON 的
   `takes` 一律列出所有已計費的 clip。點數不足 10 時 CLI 會在送出前就拒絕（exit 37）。
 - **歌曲長度無法指定**，大約 1–3 分鐘。
 - 檔名是 `<標題>-<clip id 前 8 碼>.<格式>`，兩個同名 take 不會互相覆蓋。
@@ -147,6 +147,9 @@ gflowmusic resume 20261130-141500-a1b2c3
 
 - `resume` 絕不送出新工作，只會接著串流、等待、下載。
 - 自己指定 `--run-id` 時，用同一個 id 再跑一次 `gen` 等同 `resume`，不會重複扣點——agent 重試時很有用。
+  只有在上一次確定沒送出去（送出前就被拒絕或失敗）時，同一個 id 才會重新送出。
+- `resume` 時若進度串流已經不在（伺服器回 404），CLI 會下載已知的 take，但回報 `partial`（exit 21）：
+  中斷之後才宣布的 take 可能不在清單裡，請到網頁確認。
 - 若送出當下就斷線、連 job id 都沒拿到，會得到 exit 47（`charged: maybe`）。這時**不要盲目重送**：
   先用 `gflowmusic conversations` 或網頁確認歌有沒有生成。CLI 不會自己猜是哪個 job；確認之後用
   `gflowmusic resume <run_id> --job-id <job_id>` 接續，或直接 `gflowmusic download <clip_id>`。
@@ -158,12 +161,12 @@ gflowmusic resume 20261130-141500-a1b2c3
 |---|---|---|
 | 0 | 完成 | — |
 | 1 | 未分類的錯誤，或 journal 寫不進磁碟 | 看 `detail`；journal 錯誤會附上已知的 job／clip id |
-| 2 | 參數用法錯誤（含讀不了的 prompt／歌詞檔） | 修正指令 |
+| 2 | 參數用法錯誤（含讀不了的 prompt／歌詞檔）。**只有 stderr 的文字訊息，stdout 沒有 JSON** | 修正指令 |
 | 3 | 沒有 session 或已失效 | `reauth`：`gflowmusic auth bootstrap` |
 | 10 | 403 被拒 | `none`：**停止，不要重試**，先到瀏覽器確認帳號 |
 | 11 | 設定或輸入錯誤（含找不到 id）；run 正被另一個行程處理 | `fix_input`／`wait` |
 | 15 | 無法從 Chrome 讀取 session | 依提示處理 |
-| 21 | 部分成功（某個 take 或下載失敗） | `reconcile`：`gflowmusic resume <run_id>` |
+| 21 | 部分成功（某個 take 或下載失敗，或 take 清單無法確認） | `reconcile`：`gflowmusic resume <run_id>` |
 | 31 | 沒有產生任何音訊 | 看 `detail` |
 | 37 | 點數不足 | `wait` |
 | 40 | 429 速率限制 | 送出前為 `retry_after`；送出後為 `reconcile` |

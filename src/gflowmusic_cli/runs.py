@@ -23,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import json
+import math
 import re
 import secrets
 import time
@@ -96,6 +97,10 @@ def _as_dict(value: Any) -> dict[str, Any]:
     return {}
 
 
+# Journal states in which the submit request never left this machine.
+NEVER_SENT = ("reserved", "rejected")
+
+
 def _unwrap(value: Any) -> Any:
     """Flow Music wraps some fields as ``{"value": ...}``."""
     return value.get("value") if isinstance(value, dict) and "value" in value else value
@@ -105,9 +110,10 @@ def _number(value: Any) -> float | None:
     if isinstance(value, bool):
         return None
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError):
         return None
+    return number if math.isfinite(number) else None
 
 
 def clip_fields(clip_id: str, clip: dict[str, Any]) -> dict[str, Any]:
@@ -305,6 +311,13 @@ def summarize(record: dict[str, Any]) -> dict[str, Any]:
             summary["remediation_hint"] = (
                 f"`gflowmusic resume {run_id}` retries failed downloads; failed takes cannot be recovered."
             )
+        elif record.get("takes_unconfirmed"):
+            summary["status"] = "partial"
+            summary["next_action"] = "reconcile"
+            summary["remediation_hint"] = (
+                "The take list could not be confirmed. Open the conversation in the web UI (or "
+                "`gflowmusic conversations`) and fetch any other take with `gflowmusic download <clip_id>`."
+            )
     summary["warnings"] = warnings
     summary["credits"] = {
         "before": record.get("credits_before"),
@@ -336,10 +349,14 @@ class Runner:
         """Submit *request* once and see it through. Reusing a run id resumes that run."""
         run_id = request.run_id or new_run_id()
         with self._runs.lock(run_id):
-            if self._runs.exists(run_id):
-                self._progress(f"run {run_id} already exists: resuming it, nothing new is submitted")
-                return self._resume_locked(run_id, timeout=request.timeout, job_id=None)
-            return self._start_locked(run_id, request)
+            if not self._runs.exists(run_id):
+                return self._start_locked(run_id, request)
+            if self._runs.load(run_id).get("state") in NEVER_SENT:
+                # Nothing left the machine under this id, so the id is free to use again.
+                self._progress(f"run {run_id} was never submitted: starting it again")
+                return self._start_locked(run_id, request, replace=True)
+            self._progress(f"run {run_id} already exists: resuming it, nothing new is submitted")
+            return self._resume_locked(run_id, timeout=request.timeout, job_id=None)
 
     def resume(self, run_id: str, *, timeout: float = 600.0, job_id: str | None = None) -> dict[str, Any]:
         """Continue a journaled run. Never submits.
@@ -350,7 +367,7 @@ class Runner:
         with self._runs.lock(run_id):
             return self._resume_locked(run_id, timeout=timeout, job_id=job_id)
 
-    def _start_locked(self, run_id: str, request: RunRequest) -> dict[str, Any]:
+    def _start_locked(self, run_id: str, request: RunRequest, *, replace: bool = False) -> dict[str, Any]:
         credits_before = self._credit_check()
         record: dict[str, Any] = {
             "schema": SCHEMA,
@@ -375,7 +392,10 @@ class Runner:
         }
         # Both writes must succeed before anything is sent: no journal, no submission.
         try:
-            self._runs.create(record)
+            if replace:
+                self._runs.save(record)
+            else:
+                self._runs.create(record)
             record["state"] = "submitting"
             self._runs.save(record)
         except OSError as exc:
@@ -415,13 +435,22 @@ class Runner:
             self._runs.save(record)
         except OSError as exc:
             raise self._journal_error(record, exc) from exc
+        except KeyboardInterrupt:
+            # The job is paid for and its id is only in memory: write it, and say it out loud.
+            self._save_quietly(record)
+            raise InterruptedRunError(
+                f"Interrupted just after job {job_id} was accepted.",
+                charged="maybe",
+                run_id=run_id,
+                hint=f"Continue with `gflowmusic resume {run_id} --job-id {job_id}`. Do not submit again.",
+            ) from None
         self._progress(f"run {run_id}: job {job_id} accepted")
         return self._advance(record, self._clock() + request.timeout)
 
     def _resume_locked(self, run_id: str, *, timeout: float, job_id: str | None) -> dict[str, Any]:
         record = self._runs.load(run_id)
         state = record.get("state")
-        if state in ("reserved", "rejected"):
+        if state in NEVER_SENT:
             raise ConfigurationError(
                 f"Run {run_id} was never submitted (state: {state}).",
                 hint="Nothing to resume and nothing was charged. Start a new `gflowmusic gen`.",
@@ -614,8 +643,15 @@ class Runner:
             except ConfigurationError as exc:
                 if exc.status != 404 or not record["takes"]:
                     raise
-                # The stream is gone, but the takes it announced are known: go and get them.
-                record["warnings"].append("The progress stream was no longer available on resume.")
+                # The stream is gone. Fetch the takes it had announced, but do not call the
+                # list complete: a take announced after the saved cursor would be missing.
+                record["takes_unconfirmed"] = True
+                warning = (
+                    "The progress stream was no longer available on resume, so a take announced "
+                    "after the interruption may be missing from this list."
+                )
+                if warning not in record["warnings"]:
+                    record["warnings"].append(warning)
                 finished = True
             self._runs.save(record)
             if finished or record.get("producer_complete"):
@@ -755,11 +791,18 @@ class Runner:
                 status = self._client.song_status(take["operation_id"])
                 state = str(status.get("status") or "").lower()
                 take["progress"] = status.get("progress")
-                if state == "complete":
-                    # The clip id first: a take is never marked complete without it.
+                if state == "complete" and (status.get("clip_id") or take.get("clip_id")):
                     take["clip_id"] = status.get("clip_id") or take.get("clip_id")
                     take["status"] = "complete"
                     self._progress(f"take {take['index']} is ready")
+                elif state == "complete":
+                    # Finished, yet nothing to download: say so instead of reporting success.
+                    take["error"] = {
+                        "type": "missing-clip-id",
+                        "message": f"Operation {take['operation_id']} finished without a clip id.",
+                    }
+                    take["status"] = "failed"
+                    self._progress(f"take {take['index']} finished without a clip id")
                 elif state in FAILED_STATUSES or status.get("error_type"):
                     take["error"] = {
                         "type": status.get("error_type") or state,
