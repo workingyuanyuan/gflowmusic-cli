@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+# never commit sessions, journals or generated audio
+session.json
+*.mp3
+*.m4a
+*.wav
+*.part

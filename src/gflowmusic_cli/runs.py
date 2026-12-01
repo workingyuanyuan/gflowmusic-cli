@@ -1,0 +1,844 @@
+"""The run journal and the workflow: submit once → stream → poll → download.
+
+Every run has a small JSON journal (0600) that is written *before* the job is submitted and
+after each step that learns something (job id, conversation id, stream cursor, operation and
+clip ids). A crash, a dropped stream or Ctrl-C therefore never loses a paid-for clip, and
+``resume`` continues from the journal without ever submitting a second time.
+
+Journal states:
+
+``reserved``     written, nothing sent
+``submitting``   the POST is in flight (found after a crash: outcome unknown)
+``ambiguous``    the POST was sent, its outcome is unknown
+``rejected``     the server refused the POST; nothing was charged
+``submitted``    a job id is known; the progress stream is not finished
+``streamed``     the Producer finished and takes are known
+``needs_input``  the Producer replied with text only (a question)
+``done``         takes were polled and the requested downloads attempted
+``failed``       the job produced no usable take
+"""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import json
+import re
+import secrets
+import time
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from gflowmusic_cli.client import FlowMusicClient
+from gflowmusic_cli.errors import (
+    AmbiguousSubmitError,
+    AuthExpiredError,
+    AuthMissingError,
+    ConfigurationError,
+    ForbiddenError,
+    GenerationFailedError,
+    GFlowMusicError,
+    InsufficientCreditsError,
+    InterruptedRunError,
+    JournalError,
+    NetworkError,
+    RateLimitError,
+    RunBusyError,
+    TransportTimeoutError,
+    WireFormatError,
+    redact,
+)
+from gflowmusic_cli.paths import ensure_private_dir, read_json, state_dir, write_private_json
+from gflowmusic_cli.sse import SSEEvent
+
+SCHEMA = 1
+POLL_INTERVAL = 4.0
+MAX_STREAM_RECONNECTS = 3
+#: A reply can hold two takes at about 5 credits each.
+MIN_CREDITS = 10
+FAILED_STATUSES = frozenset(
+    {"failed", "failure", "error", "errored", "cancelled", "canceled", "rejected", "timeout", "timed_out"}
+)
+USABLE = ("complete", "unknown")
+UNFINISHED_STATES = ("submitting", "ambiguous", "submitted", "streamed")
+
+_RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_SLUG = re.compile(r"[^\w]+", re.UNICODE)
+
+Progress = Callable[[str], None]
+
+
+def now_iso() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def new_run_id() -> str:
+    return f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
+
+
+def clip_filename(title: str | None, clip_id: str, audio_format: str) -> str:
+    """``<title-slug>-<first 8 of clip id>.<format>``: two takes with one title never collide."""
+    slug = _SLUG.sub("-", title or "").strip("-_")[:60].rstrip("-_") or "clip"
+    return f"{slug}-{clip_id[:8]}.{audio_format}"
+
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        with contextlib.suppress(ValueError):
+            parsed = json.loads(value)
+            if isinstance(parsed, dict):
+                return parsed
+    return {}
+
+
+def _unwrap(value: Any) -> Any:
+    """Flow Music wraps some fields as ``{"value": ...}``."""
+    return value.get("value") if isinstance(value, dict) and "value" in value else value
+
+
+def _number(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def clip_fields(clip_id: str, clip: dict[str, Any]) -> dict[str, Any]:
+    """The useful, stable subset of one ``/clips`` entry."""
+    lyrics = _unwrap(clip.get("lyrics"))
+    operation = clip.get("operation") if isinstance(clip.get("operation"), dict) else {}
+    return {
+        "clip_id": clip_id,
+        "title": clip.get("title"),
+        "duration_s": _number(_unwrap(clip.get("duration"))),
+        "sound_prompt": operation.get("sound_prompt"),
+        "lyrics": lyrics.get("text") if isinstance(lyrics, dict) else lyrics,
+        "audio_url": clip.get("audio_url"),
+        "wav_url": clip.get("wav_url"),
+        "privacy": clip.get("privacy"),
+        "created_at": clip.get("created_at"),
+        "conversation_id": operation.get("conversation_id"),
+    }
+
+
+@dataclass
+class RunRequest:
+    kind: str  # "gen" or "follow"
+    prompt: str  # the effective prompt, exactly as sent
+    model: str
+    audio_format: str
+    out_dir: str
+    download: bool = True
+    download_limit: int | None = None
+    timeout: float = 600.0
+    conversation_id: str | None = None
+    current_clip_id: str | None = None
+    instrumental: bool = False
+    run_id: str | None = None
+
+
+def conversation_body(request: RunRequest) -> dict[str, Any]:
+    """The JSON body of ``POST /__api/conversation`` (see docs/FLOWMUSIC_API.md §3.1)."""
+    clip = request.current_clip_id
+    body: dict[str, Any] = {
+        "parts": [{"content": request.prompt, "part_kind": "user-prompt"}],
+        "client_context": {
+            "current_song_id": clip,
+            "song_queue": [{"id": clip}] if clip else [],
+            "selected_model": request.model,
+            "lyrics_id_map": {},
+            "ghostwriter_version": "standard",
+            "onboarding_variant": None,
+            "client_platform": "web",
+            # False discourages the Producer from asking instead of generating.
+            "clarifying_questions": {
+                "supports_question_options": False,
+                "supports_multi_question_options": False,
+            },
+        },
+        "model_name": "producer:standard",
+        "mode": "standard",
+    }
+    if request.conversation_id:
+        body["conversation_id"] = request.conversation_id
+    return body
+
+
+class RunStore:
+    def __init__(self, directory: Path | None = None) -> None:
+        self.directory = directory or state_dir() / "runs"
+
+    def path(self, run_id: str) -> Path:
+        if not _RUN_ID.match(run_id):
+            raise ConfigurationError(f"Invalid run id {run_id!r}: use 1-64 letters, digits, '.', '_' or '-'.")
+        return self.directory / f"{run_id}.json"
+
+    @contextlib.contextmanager
+    def lock(self, run_id: str) -> Iterator[None]:
+        """Hold the run for this process. One run is never worked on by two processes."""
+        path = self.path(run_id).with_suffix(".lock")
+        ensure_private_dir(self.directory)
+        with open(path, "a+") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RunBusyError(
+                    f"Run {run_id} is being worked on by another process.",
+                    hint=f"Wait for it to finish, then `gflowmusic resume {run_id}`. Do not submit again.",
+                    run_id=run_id,
+                ) from None
+            yield
+
+    def exists(self, run_id: str) -> bool:
+        return self.path(run_id).is_file()
+
+    def create(self, record: dict[str, Any]) -> None:
+        """Reserve the run id; raises :class:`FileExistsError` when it is taken."""
+        write_private_json(self.path(record["run_id"]), record, exclusive=True)
+
+    def save(self, record: dict[str, Any]) -> None:
+        record["updated_at"] = now_iso()
+        write_private_json(self.path(record["run_id"]), record)
+
+    def load(self, run_id: str) -> dict[str, Any]:
+        record = read_json(self.path(run_id))
+        if not isinstance(record, dict):
+            raise ConfigurationError(f"No run named {run_id!r}.", hint="List runs with `gflowmusic resume`.")
+        return record
+
+    def all(self) -> list[dict[str, Any]]:
+        records = []
+        if self.directory.is_dir():
+            for path in self.directory.glob("*.json"):
+                with contextlib.suppress(ValueError, OSError):
+                    record = read_json(path)
+                    if isinstance(record, dict) and "run_id" in record:
+                        records.append(record)
+        return sorted(records, key=lambda r: str(r.get("created_at", "")))
+
+    def unfinished(self) -> list[dict[str, Any]]:
+        return [
+            r
+            for r in self.all()
+            if r.get("state") in UNFINISHED_STATES
+            or (r.get("state") == "done" and any(t.get("download") == "failed" for t in r.get("takes", [])))
+        ]
+
+    def latest_clip_for_conversation(self, conversation_id: str) -> str | None:
+        """The first usable clip of the newest local run in *conversation_id*."""
+        for record in reversed(self.all()):
+            if record.get("conversation_id") != conversation_id:
+                continue
+            for take in record.get("takes", []):
+                if take.get("status") in USABLE and take.get("clip_id"):
+                    return take["clip_id"]
+        return None
+
+
+def run_brief(record: dict[str, Any]) -> dict[str, Any]:
+    """One line of ``resume`` with no id."""
+    return {
+        "run_id": record.get("run_id"),
+        "state": record.get("state"),
+        "kind": record.get("kind"),
+        "created_at": record.get("created_at"),
+        "conversation_id": record.get("conversation_id"),
+        "job_id": record.get("job_id"),
+        "prompt": (record.get("prompt") or "")[:80],
+        "takes": len(record.get("takes", [])),
+    }
+
+
+def summarize(record: dict[str, Any]) -> dict[str, Any]:
+    """The document a finished (or question-ending) run prints on stdout."""
+    run_id = record["run_id"]
+    takes = record.get("takes", [])
+    warnings = list(record.get("warnings", []))
+    failed_calls = record.get("failed_calls", [])
+    if failed_calls:
+        warnings.append(f"{len(failed_calls)} audio request(s) returned no clip.")
+    summary: dict[str, Any] = {
+        "schema": SCHEMA,
+        "status": "ok",
+        "run_id": run_id,
+        "kind": record.get("kind"),
+        "job_id": record.get("job_id"),
+        "conversation_id": record.get("conversation_id"),
+        "conversation_title": record.get("conversation_title"),
+        "model": record.get("model"),
+        "effective_prompt": record.get("prompt"),
+        "producer_text": record.get("producer_text"),
+        "lyrics": record.get("lyrics"),
+    }
+    if record.get("stream_error"):
+        warnings.append(f"The Producer reported an error: {record['stream_error']}")
+    if record.get("state") == "needs_input":
+        conversation = record.get("conversation_id") or "<conversation_id>"
+        summary.update(
+            status="needs_input",
+            question=record.get("producer_text"),
+            takes=[],
+            files=[],
+            charged="no",
+            next_action="fix_input",
+            remediation_hint=f'Answer with `gflowmusic follow {conversation} "<your reply>"`.',
+        )
+    else:
+        bad_generation = [t for t in takes if t.get("status") not in USABLE]
+        bad_download = [t for t in takes if t.get("download") == "failed"]
+        summary.update(
+            takes=takes,
+            files=[t["path"] for t in takes if t.get("download") == "ok" and t.get("path")],
+            charged="yes",
+            next_action="none",
+        )
+        if bad_generation or bad_download or failed_calls or record.get("stream_error"):
+            summary["status"] = "partial"
+            summary["next_action"] = "reconcile"
+            summary["remediation_hint"] = (
+                f"`gflowmusic resume {run_id}` retries failed downloads; failed takes cannot be recovered."
+            )
+    summary["warnings"] = warnings
+    summary["credits"] = {
+        "before": record.get("credits_before"),
+        "after": record.get("credits_after"),
+        "note": "About 5 credits per generated clip, downloaded or not; deductions lag by about a minute.",
+    }
+    return summary
+
+
+class Runner:
+    def __init__(
+        self,
+        client: FlowMusicClient,
+        runs: RunStore,
+        *,
+        progress: Progress = lambda _message: None,
+        sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._client = client
+        self._runs = runs
+        self._progress = progress
+        self._sleep = sleep
+        self._clock = clock
+
+    # -- entry points --------------------------------------------------------------------
+
+    def start(self, request: RunRequest) -> dict[str, Any]:
+        """Submit *request* once and see it through. Reusing a run id resumes that run."""
+        run_id = request.run_id or new_run_id()
+        with self._runs.lock(run_id):
+            if self._runs.exists(run_id):
+                self._progress(f"run {run_id} already exists: resuming it, nothing new is submitted")
+                return self._resume_locked(run_id, timeout=request.timeout, job_id=None)
+            return self._start_locked(run_id, request)
+
+    def resume(self, run_id: str, *, timeout: float = 600.0, job_id: str | None = None) -> dict[str, Any]:
+        """Continue a journaled run. Never submits.
+
+        ``job_id`` settles a run whose submission outcome is unknown, once a human or agent
+        has identified the job it started.
+        """
+        with self._runs.lock(run_id):
+            return self._resume_locked(run_id, timeout=timeout, job_id=job_id)
+
+    def _start_locked(self, run_id: str, request: RunRequest) -> dict[str, Any]:
+        credits_before = self._credit_check()
+        record: dict[str, Any] = {
+            "schema": SCHEMA,
+            "run_id": run_id,
+            "kind": request.kind,
+            "state": "reserved",
+            "created_at": now_iso(),
+            "prompt": request.prompt,
+            "model": request.model,
+            "instrumental": request.instrumental,
+            "audio_format": request.audio_format,
+            "out_dir": request.out_dir,
+            "download": request.download,
+            "download_limit": request.download_limit,
+            "conversation_id": request.conversation_id,
+            "current_clip_id": request.current_clip_id,
+            "job_id": None,
+            "last_event_id": None,
+            "takes": [],
+            "warnings": [],
+            "credits_before": credits_before,
+        }
+        # Both writes must succeed before anything is sent: no journal, no submission.
+        try:
+            self._runs.create(record)
+            record["state"] = "submitting"
+            self._runs.save(record)
+        except OSError as exc:
+            raise JournalError(
+                f"{type(exc).__name__}: {exc}",
+                charged="no",
+                next_action="none",
+                run_id=run_id,
+                hint="Nothing was submitted. Fix the disk problem and run the command again.",
+            ) from exc
+        try:
+            job_id = self._client.submit(conversation_body(request))
+        except AmbiguousSubmitError as exc:
+            record["state"] = "ambiguous"
+            self._save_quietly(record)
+            exc.run_id = run_id
+            exc.hint = self._ambiguous_hint(run_id, None)
+            raise
+        except GFlowMusicError as exc:
+            record["state"] = "rejected"
+            record["error"] = exc.to_problem()
+            self._save_quietly(record)
+            exc.run_id = run_id
+            raise
+        except KeyboardInterrupt:
+            record["state"] = "ambiguous"
+            self._save_quietly(record)
+            raise InterruptedRunError(
+                "Interrupted while submitting; whether the job started is unknown.",
+                charged="maybe",
+                run_id=run_id,
+                hint=self._ambiguous_hint(run_id, None),
+            ) from None
+        record["job_id"] = job_id
+        record["state"] = "submitted"
+        try:
+            self._runs.save(record)
+        except OSError as exc:
+            raise self._journal_error(record, exc) from exc
+        self._progress(f"run {run_id}: job {job_id} accepted")
+        return self._advance(record, self._clock() + request.timeout)
+
+    def _resume_locked(self, run_id: str, *, timeout: float, job_id: str | None) -> dict[str, Any]:
+        record = self._runs.load(run_id)
+        state = record.get("state")
+        if state in ("reserved", "rejected"):
+            raise ConfigurationError(
+                f"Run {run_id} was never submitted (state: {state}).",
+                hint="Nothing to resume and nothing was charged. Start a new `gflowmusic gen`.",
+                run_id=run_id,
+            )
+        if state in ("submitting", "ambiguous"):
+            if job_id is None:
+                raise self._ambiguous_error(record)
+            record["job_id"] = job_id
+            record["last_event_id"] = None
+            record["state"] = "submitted"
+            self._runs.save(record)
+            self._progress(f"run {run_id}: continuing with job {job_id}")
+        elif job_id is not None and job_id != record.get("job_id"):
+            raise ConfigurationError(
+                f"Run {run_id} already belongs to job {record.get('job_id')}.", run_id=run_id
+            )
+        return self._advance(record, self._clock() + timeout)
+
+    # -- errors with run context ---------------------------------------------------------
+
+    @staticmethod
+    def _ambiguous_hint(run_id: str, running_job_id: str | None) -> str:
+        hint = (
+            "Do NOT submit again blindly. Look for the new song with `gflowmusic conversations` "
+            "or in the web UI. "
+        )
+        if running_job_id:
+            hint += (
+                f"A job is running in this conversation now: {running_job_id}. If it is this run's, "
+                f"continue with `gflowmusic resume {run_id} --job-id {running_job_id}`."
+            )
+        else:
+            hint += (
+                f"If you find its job id, continue with `gflowmusic resume {run_id} --job-id <job_id>`; "
+                "finished clips can be fetched with `gflowmusic download <clip_id>`."
+            )
+        return hint
+
+    def _ambiguous_error(self, record: dict[str, Any]) -> AmbiguousSubmitError:
+        """Report an unsettled submission; never guess which job it started."""
+        run_id = record["run_id"]
+        running: str | None = None
+        conversation = record.get("conversation_id")
+        if conversation:
+            try:
+                job = self._client.running_job(conversation)
+            except ForbiddenError as exc:
+                exc.run_id = run_id
+                exc.charged = "maybe"
+                raise
+            except GFlowMusicError:
+                job = None
+            running = job["job_id"] if job else None
+        return AmbiguousSubmitError(
+            f"Run {run_id} was sent, but which job it started (if any) is unknown.",
+            run_id=run_id,
+            hint=self._ambiguous_hint(run_id, running),
+        )
+
+    @staticmethod
+    def _journal_error(record: dict[str, Any], exc: OSError) -> JournalError:
+        run_id, job_id = record["run_id"], record.get("job_id")
+        known = [f"job {job_id}"] if job_id else []
+        known += [f"conversation {record['conversation_id']}"] if record.get("conversation_id") else []
+        known += [f"clip {t['clip_id']}" for t in record.get("takes", []) if t.get("clip_id")]
+        return JournalError(
+            f"{type(exc).__name__}: {exc}. Known so far: {', '.join(known) or 'nothing'}.",
+            charged="yes" if record.get("takes") else "maybe",
+            run_id=run_id,
+            hint="Fix the disk problem, then continue with "
+            f"`gflowmusic resume {run_id}"
+            + (f" --job-id {job_id}`" if job_id else "`")
+            + ". Do not submit again.",
+        )
+
+    def _save_quietly(self, record: dict[str, Any]) -> None:
+        """Save on an error path, where a second failure must not hide the first."""
+        with contextlib.suppress(OSError):
+            self._runs.save(record)
+
+    @staticmethod
+    def _accepted_error(exc: GFlowMusicError, record: dict[str, Any]) -> None:
+        """Rewrite *exc* for a run whose job was accepted: running the command again pays twice."""
+        run_id = record["run_id"]
+        exc.run_id = run_id
+        if record.get("state") == "failed":
+            return  # terminal: there is nothing to resume
+        exc.charged = "yes" if record.get("takes") else "maybe"
+        resume_hint = f"Continue with `gflowmusic resume {run_id}`. Do not submit again."
+        if isinstance(exc, ForbiddenError):
+            exc.hint = f"{exc.hint} The run is saved as {run_id}."
+        elif isinstance(exc, AuthExpiredError | AuthMissingError):
+            exc.hint = f"{exc.hint} Then: {resume_hint}"
+        else:
+            if exc.next_action in ("retry", "retry_after"):
+                exc.next_action = "reconcile"
+            exc.hint = resume_hint
+
+    # -- workflow ------------------------------------------------------------------------
+
+    def _advance(self, record: dict[str, Any], deadline: float) -> dict[str, Any]:
+        run_id = record["run_id"]
+        try:
+            if record["state"] == "submitted":
+                self._stream(record, deadline)
+            if record["state"] in ("streamed", "done"):
+                self._poll(record, deadline)
+                self._metadata(record)
+                self._download(record)
+                if any(t.get("status") in USABLE for t in record["takes"]):
+                    record["state"] = "done"
+                    self._runs.save(record)
+                    try:
+                        record["credits_after"] = self._credit_snapshot()
+                    except ForbiddenError:
+                        raise  # the account may be blocked: the caller must hear about it
+                    except GFlowMusicError:
+                        pass
+                else:
+                    record["state"] = "failed"
+                self._runs.save(record)
+            if record["state"] == "failed":
+                raise GenerationFailedError(self._failure_detail(record))
+        except KeyboardInterrupt:
+            self._save_quietly(record)
+            raise InterruptedRunError(
+                "Interrupted; the run is saved.",
+                charged="yes" if record.get("takes") else "maybe",
+                run_id=run_id,
+                hint=f"Continue with `gflowmusic resume {run_id}`. Do not submit again.",
+            ) from None
+        except OSError as exc:
+            raise self._journal_error(record, exc) from exc
+        except GFlowMusicError as exc:
+            self._save_quietly(record)
+            self._accepted_error(exc, record)
+            raise
+        return summarize(record)
+
+    def _failure_detail(self, record: dict[str, Any]) -> str:
+        reasons = [
+            f"take {t.get('index')}: {(t.get('error') or {}).get('message') or t.get('status')}"
+            for t in record.get("takes", [])
+        ]
+        reasons += [f"audio request failed: {c}" for c in record.get("failed_calls", [])]
+        if record.get("stream_error"):
+            reasons.append(f"stream error: {record['stream_error']}")
+        return "; ".join(reasons) or "The Producer finished without audio or a reply."
+
+    def _credit_snapshot(self) -> dict[str, Any]:
+        return {**self._client.credits(), "fetched_at": now_iso()}
+
+    def _credit_check(self) -> dict[str, Any]:
+        """Refuse to submit unless the balance is known and covers a two-take reply."""
+        snapshot = self._credit_snapshot()
+        remaining = _number(snapshot.get("credits_remaining"))
+        if remaining is None:
+            raise WireFormatError("The credit balance could not be read, so nothing was submitted.")
+        if remaining < MIN_CREDITS:
+            raise InsufficientCreditsError(
+                f"{remaining:g} credits left; one request can cost up to {MIN_CREDITS}."
+            )
+        return snapshot
+
+    # -- stream --------------------------------------------------------------------------
+
+    def _stream(self, record: dict[str, Any], deadline: float) -> None:
+        failures = 0
+        while True:
+            finished = False
+            try:
+                cursor = record.get("last_event_id") or "0"
+                for event in self._client.stream_events(record["job_id"], cursor):
+                    if self._on_event(record, event):
+                        finished = True
+                        break
+                    if self._clock() > deadline:
+                        raise TransportTimeoutError(
+                            "The Producer was still working when the time limit passed.", next_action="wait"
+                        )
+            except (NetworkError, TransportTimeoutError):
+                self._runs.save(record)
+                failures += 1
+                if failures > MAX_STREAM_RECONNECTS or self._clock() > deadline:
+                    raise
+                self._progress(f"progress stream dropped; reconnecting ({failures}/{MAX_STREAM_RECONNECTS})")
+                self._sleep(2.0 * failures)
+                continue
+            except ConfigurationError as exc:
+                if exc.status != 404 or not record["takes"]:
+                    raise
+                # The stream is gone, but the takes it announced are known: go and get them.
+                record["warnings"].append("The progress stream was no longer available on resume.")
+                finished = True
+            self._runs.save(record)
+            if finished or record.get("producer_complete"):
+                break
+            failures += 1
+            if failures > MAX_STREAM_RECONNECTS or self._clock() > deadline:
+                raise NetworkError("The progress stream ended before the Producer finished.")
+            self._sleep(2.0 * failures)
+
+        if record["takes"]:
+            record["state"] = "streamed"
+        elif record.get("failed_calls") or record.get("stream_error"):
+            record["state"] = "failed"
+        elif record.get("producer_text"):
+            record["state"] = "needs_input"
+            self._progress("the Producer replied with text only (no song was generated)")
+        else:
+            record["state"] = "failed"
+        self._runs.save(record)
+
+    def _on_event(self, record: dict[str, Any], event: SSEEvent) -> bool:
+        """Fold one stream event into the journal. True means the stream is over.
+
+        The cursor moves only after the event is fully applied, so an interrupt in the middle
+        makes the next attempt replay the event instead of skipping half of it.
+        """
+        done = self._apply_event(record, event)
+        if event.id:
+            record["last_event_id"] = event.id
+        return done
+
+    def _apply_event(self, record: dict[str, Any], event: SSEEvent) -> bool:
+        data = event.json()
+        if event.event == "part":
+            if not isinstance(data, dict) or not isinstance(data.get("part"), dict):
+                raise WireFormatError("The progress stream sent a `part` event that is not valid JSON.")
+            self._on_part(record, data)
+            return False
+        data = data if isinstance(data, dict) else {}
+        if event.event == "conversation_id":
+            if data.get("id"):
+                record["conversation_id"] = data["id"]
+                self._runs.save(record)
+        elif event.event == "generated-title":
+            record["conversation_title"] = data.get("title")
+        elif event.event == "complete":
+            record["producer_complete"] = True
+        elif event.event == "error":
+            record["stream_error"] = redact(event.data)[:500]
+            record["producer_complete"] = True
+            return True
+        elif event.event == "final":
+            record["producer_complete"] = True
+            return True
+        return False
+
+    def _on_part(self, record: dict[str, Any], data: dict[str, Any]) -> None:
+        if data.get("status") != "final":
+            return
+        part = data["part"]
+        kind = part.get("part_kind")
+        tool = part.get("tool_name")
+        if kind == "tool-call" and tool == "audio__create_song":
+            if record.get("instrumental") and _as_dict(part.get("args")).get("lyrics_id"):
+                warning = "--instrumental was requested, but the Producer attached lyrics to a take."
+                if warning not in record["warnings"]:
+                    record["warnings"].append(warning)
+            self._progress("the Producer requested a song")
+        elif kind == "tool-call" and tool == "lyrics__create":
+            self._progress("the Producer is writing lyrics")
+            return
+        elif kind == "tool-return" and tool == "lyrics__create":
+            content = _as_dict(part.get("content"))
+            record["lyrics"] = {k: content.get(k) for k in ("title", "lyrics", "sound_prompt", "lyrics_id")}
+        elif kind == "tool-return" and tool == "audio__create_song":
+            self._add_takes(record, _as_dict(part.get("content")), part.get("content"))
+        elif kind == "text":
+            texts = record.setdefault("texts", {})
+            texts[str(data.get("index"))] = part.get("content")
+            ordered = sorted(texts.items(), key=lambda item: _number(item[0]) or 0)
+            record["producer_text"] = "\n\n".join(str(text) for _, text in ordered if text)
+        else:
+            return
+        self._runs.save(record)
+
+    def _add_takes(self, record: dict[str, Any], content: dict[str, Any], raw: Any) -> None:
+        takes: list[dict[str, Any]] = record["takes"]
+        known = False
+        pairs = (
+            ("a", content.get("operation_id"), content.get("clip_id")),
+            ("b", content.get("operation_id_b"), content.get("clip_id_b")),
+        )
+        for variant, operation_id, clip_id in pairs:
+            if not operation_id and not clip_id:
+                continue
+            known = True
+            if any(
+                (operation_id and t.get("operation_id") == operation_id)
+                or (clip_id and t.get("clip_id") == clip_id)
+                for t in takes
+            ):
+                continue  # a replayed event after a reconnect
+            takes.append(
+                {
+                    "index": len(takes) + 1,
+                    "variant": variant,
+                    "operation_id": operation_id,
+                    "clip_id": clip_id,
+                    "title": content.get("title"),
+                    "status": "pending",
+                    "download": "none",
+                    "path": None,
+                    "error": None,
+                }
+            )
+            self._progress(f"take {len(takes)} queued (clip {clip_id})")
+        if not known:
+            failed = redact(json.dumps(raw, ensure_ascii=False, default=str))[:300]
+            calls = record.setdefault("failed_calls", [])
+            if failed not in calls:
+                calls.append(failed)
+
+    # -- poll, metadata, download ----------------------------------------------------------
+
+    def _poll(self, record: dict[str, Any], deadline: float) -> None:
+        for take in record["takes"]:
+            if take["status"] == "pending" and not take.get("operation_id"):
+                take["status"] = "unknown"  # no operation to ask about; the download decides
+        pending = [t for t in record["takes"] if t["status"] == "pending"]
+        while pending:
+            for take in list(pending):
+                if self._clock() > deadline:
+                    raise TransportTimeoutError(
+                        f"{len(pending)} take(s) were still generating when the time limit passed.",
+                        next_action="wait",
+                    )
+                status = self._client.song_status(take["operation_id"])
+                state = str(status.get("status") or "").lower()
+                take["progress"] = status.get("progress")
+                if state == "complete":
+                    # The clip id first: a take is never marked complete without it.
+                    take["clip_id"] = status.get("clip_id") or take.get("clip_id")
+                    take["status"] = "complete"
+                    self._progress(f"take {take['index']} is ready")
+                elif state in FAILED_STATUSES or status.get("error_type"):
+                    take["error"] = {
+                        "type": status.get("error_type") or state,
+                        "message": redact(str(status.get("error_message") or state)),
+                    }
+                    take["status"] = "failed"
+                    self._progress(f"take {take['index']} failed: {take['error']['type']}")
+                else:
+                    continue
+                pending.remove(take)
+                self._runs.save(record)
+            if pending:
+                self._sleep(POLL_INTERVAL)
+
+    def _metadata(self, record: dict[str, Any]) -> None:
+        wanted = [
+            t for t in record["takes"] if t["status"] in USABLE and t.get("clip_id") and "audio_url" not in t
+        ]
+        if not wanted:
+            return
+        try:
+            clips = self._client.clips([t["clip_id"] for t in wanted])
+        except (AuthExpiredError, AuthMissingError, ForbiddenError, RateLimitError):
+            raise
+        except GFlowMusicError as exc:
+            warning = f"Clip metadata could not be read: {exc.detail or exc.title}"
+            if warning not in record["warnings"]:
+                record["warnings"].append(warning)
+            return
+        for take in wanted:
+            clip = clips.get(take["clip_id"])
+            if not isinstance(clip, dict):
+                continue
+            fields = clip_fields(take["clip_id"], clip)
+            fields.pop("clip_id")
+            fields.pop("conversation_id")
+            fields["title"] = fields["title"] or take.get("title")
+            take.update(fields)
+        self._runs.save(record)
+
+    def _download(self, record: dict[str, Any]) -> None:
+        candidates = [t for t in record["takes"] if t["status"] in USABLE and t.get("clip_id")]
+        limit = record.get("download_limit")
+        if not record.get("download", True):
+            chosen = []
+        else:
+            chosen = candidates if limit is None else candidates[:limit]
+        for take in candidates:
+            if take not in chosen and take["download"] == "none":
+                take["download"] = "skipped"
+        audio_format = record["audio_format"]
+        for take in chosen:
+            existing = Path(take["path"]) if take.get("path") else None
+            if existing is not None and existing.is_file() and existing.stat().st_size > 0:
+                take["download"] = "ok"
+                continue
+            destination = Path(record["out_dir"]) / clip_filename(
+                take.get("title"), take["clip_id"], audio_format
+            )
+            try:
+                size = self._client.download(take["clip_id"], audio_format, destination)
+            except (AuthExpiredError, AuthMissingError, ForbiddenError, RateLimitError):
+                raise
+            except GFlowMusicError as exc:
+                # Only what describes this file: the run-level fields come from the summary.
+                take["download"] = "failed"
+                take["download_error"] = {
+                    "title": exc.title,
+                    "detail": exc.detail,
+                    "status": exc.status,
+                    "exit_code": exc.exit_code,
+                }
+                self._progress(f"take {take['index']}: download failed ({exc.title})")
+            except OSError as exc:
+                take["download"] = "failed"
+                take["download_error"] = {"title": "Could not write the file", "detail": str(exc)}
+                self._progress(f"take {take['index']}: could not write {destination}")
+            else:
+                take.update(download="ok", path=str(destination), bytes=size, format=audio_format)
+                take.pop("download_error", None)
+                self._progress(f"take {take['index']}: saved {destination}")
+            self._runs.save(record)
