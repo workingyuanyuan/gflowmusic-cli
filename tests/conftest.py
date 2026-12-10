@@ -5,13 +5,14 @@ from __future__ import annotations
 import base64
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 
+from gflowmusic_cli import states
 from gflowmusic_cli.auth import Session, SessionStore
 from gflowmusic_cli.client import FlowMusicClient
 from gflowmusic_cli.runs import Runner, RunStore
@@ -205,6 +206,18 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("GFLOWMUSIC_HOME", str(tmp_path / "home"))
     monkeypatch.delenv("GFLOWMUSIC_DEBUG", raising=False)
     return tmp_path / "home"
+
+
+@pytest.fixture(autouse=True)
+def transitions(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
+    """Fail any test whose run took a state transition the tables do not declare.
+
+    Collected instead of raised: a raise inside a download worker would be swallowed.
+    """
+    seen: list[str] = []
+    monkeypatch.setattr(states, "on_invalid", seen.append)
+    yield seen
+    assert not seen, f"undeclared state transitions: {seen}"
 
 
 @pytest.fixture

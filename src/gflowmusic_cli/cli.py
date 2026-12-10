@@ -21,7 +21,6 @@ from gflowmusic_cli.auth import Session, SessionStore
 from gflowmusic_cli.client import AUDIO_FORMATS, DEFAULT_MODEL, FlowMusicClient, token_is_accepted
 from gflowmusic_cli.errors import AuthMissingError, ConfigurationError, TransportTimeoutError
 from gflowmusic_cli.runs import (
-    FAILED_STATUSES,
     POLL_INTERVAL,
     Runner,
     RunRequest,
@@ -32,6 +31,7 @@ from gflowmusic_cli.runs import (
     run_brief,
     spawn,
 )
+from gflowmusic_cli.states import operation_outcome
 
 INSTRUMENTAL_SUFFIX = "Instrumental only: no vocals, no lyrics."
 LYRICS_PREFIX = "Use exactly these lyrics, word for word, and do not rewrite them:"
@@ -457,13 +457,12 @@ def status(operation_id: str, wait: bool, timeout: float, output_format: str) ->
         with make_client() as client:
             while True:
                 operation = client.song_status(operation_id)
-                state = str(operation.get("status") or "").lower()
-                finished = state == "complete" or state in FAILED_STATUSES or operation.get("error_type")
-                if finished or not wait:
+                if operation_outcome(operation) is not None or not wait:
                     return {"schema": 1, "status": "ok", "operation": operation}
                 if time.monotonic() > deadline:
+                    state = str(operation.get("status") or "").lower() or "running"
                     raise TransportTimeoutError(
-                        f"Operation {operation_id} was still {state or 'running'}.", next_action="wait"
+                        f"Operation {operation_id} was still {state}.", next_action="wait"
                     )
                 time.sleep(POLL_INTERVAL)
 

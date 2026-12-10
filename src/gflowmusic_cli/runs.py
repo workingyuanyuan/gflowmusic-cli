@@ -5,18 +5,8 @@ after each step that learns something (job id, conversation id, stream cursor, o
 clip ids). A crash, a dropped stream or Ctrl-C therefore never loses a paid-for clip, and
 ``resume`` continues from the journal without ever submitting a second time.
 
-Journal states:
-
-``reserved``     written, nothing sent
-``submitting``   the POST is in flight (found after a crash: outcome unknown)
-``ambiguous``    the POST was sent, its outcome is unknown
-``rejected``     the server refused the POST; nothing was charged
-``submitted``    a job id is known; the progress stream is not finished
-``streamed``     the Producer finished and takes are known
-``needs_input``  the Producer replied with text only (a question)
-``unconfirmed``  the stream expired before any take was announced: what the job made is unknown
-``done``         takes were polled and the requested downloads attempted
-``failed``       the job produced no usable take
+The journal states of a run and of its takes, and the transitions allowed between them, are
+in :mod:`gflowmusic_cli.states`.
 """
 
 from __future__ import annotations
@@ -57,6 +47,19 @@ from gflowmusic_cli.errors import (
 )
 from gflowmusic_cli.paths import ensure_private_dir, read_json, state_dir, write_private_json
 from gflowmusic_cli.sse import SSEEvent
+from gflowmusic_cli.states import (
+    NEVER_SENT,
+    UNFINISHED_STATES,
+    USABLE,
+    RunState,
+    TakeDownload,
+    TakeStatus,
+    is_run_state,
+    operation_outcome,
+    set_run_state,
+    set_take_download,
+    set_take_status,
+)
 
 SCHEMA = 1
 POLL_INTERVAL = 2.0
@@ -67,11 +70,6 @@ FATAL_ERRORS = (AuthExpiredError, AuthMissingError, ForbiddenError, RateLimitErr
 MAX_STREAM_RECONNECTS = 3
 #: A reply can hold two takes at about 5 credits each.
 MIN_CREDITS = 10
-FAILED_STATUSES = frozenset(
-    {"failed", "failure", "error", "errored", "cancelled", "canceled", "rejected", "timeout", "timed_out"}
-)
-USABLE = ("complete", "unknown")
-UNFINISHED_STATES = ("submitting", "ambiguous", "submitted", "streamed")
 
 _RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SLUG = re.compile(r"[^\w]+", re.UNICODE)
@@ -125,8 +123,6 @@ def _as_dict(value: Any) -> dict[str, Any]:
     return {}
 
 
-# Journal states in which the submit request never left this machine.
-NEVER_SENT = ("reserved", "rejected")
 STREAM_GONE_WARNING = (
     "The progress stream was no longer available on resume, so a take announced "
     "after the interruption may be missing from this list."
@@ -139,7 +135,7 @@ def job_id_unproven(record: dict[str, Any]) -> bool:
     The id may simply be wrong, so another one may still be given for the run.
     """
     return (
-        record.get("state") == "unconfirmed"
+        record.get("state") == RunState.UNCONFIRMED
         and bool(record.get("job_id_from_user"))
         and record.get("last_event_id") is None
     )
@@ -278,7 +274,10 @@ class RunStore:
             r
             for r in self.all()
             if r.get("state") in UNFINISHED_STATES
-            or (r.get("state") == "done" and any(t.get("download") == "failed" for t in r.get("takes", [])))
+            or (
+                r.get("state") == RunState.DONE
+                and any(t.get("download") == TakeDownload.FAILED for t in r.get("takes", []))
+            )
         ]
 
     def latest_clip_for_conversation(self, conversation_id: str) -> str | None:
@@ -329,7 +328,7 @@ def summarize(record: dict[str, Any]) -> dict[str, Any]:
     }
     if record.get("stream_error"):
         warnings.append(f"The Producer reported an error: {record['stream_error']}")
-    if record.get("state") == "unconfirmed":
+    if record.get("state") == RunState.UNCONFIRMED:
         conversation = record.get("conversation_id")
         where = f"conversation {conversation}" if conversation else "the newest conversation"
         recheck = (
@@ -351,7 +350,7 @@ def summarize(record: dict[str, Any]) -> dict[str, Any]:
                 + recheck
             ),
         )
-    elif record.get("state") == "needs_input":
+    elif record.get("state") == RunState.NEEDS_INPUT:
         conversation = record.get("conversation_id") or "<conversation_id>"
         summary.update(
             status="needs_input",
@@ -364,10 +363,10 @@ def summarize(record: dict[str, Any]) -> dict[str, Any]:
         )
     else:
         bad_generation = [t for t in takes if t.get("status") not in USABLE]
-        bad_download = [t for t in takes if t.get("download") == "failed"]
+        bad_download = [t for t in takes if t.get("download") == TakeDownload.FAILED]
         summary.update(
             takes=takes,
-            files=[t["path"] for t in takes if t.get("download") == "ok" and t.get("path")],
+            files=[t["path"] for t in takes if t.get("download") == TakeDownload.OK and t.get("path")],
             charged="yes",
             next_action="none",
         )
@@ -456,7 +455,7 @@ class Runner:
             "schema": SCHEMA,
             "run_id": run_id,
             "kind": request.kind,
-            "state": "reserved",
+            "state": RunState.RESERVED.value,
             "created_at": now_iso(),
             "prompt": request.prompt,
             "model": request.model,
@@ -479,7 +478,7 @@ class Runner:
                 self._runs.save(record)
             else:
                 self._runs.create(record)
-            record["state"] = "submitting"
+            set_run_state(record, RunState.SUBMITTING)
             self._runs.save(record)
         except OSError as exc:
             raise JournalError(
@@ -492,19 +491,19 @@ class Runner:
         try:
             job_id = self._client.submit(conversation_body(request))
         except AmbiguousSubmitError as exc:
-            record["state"] = "ambiguous"
+            set_run_state(record, RunState.AMBIGUOUS)
             self._save_quietly(record)
             exc.run_id = run_id
             exc.hint = self._ambiguous_hint(run_id, None)
             raise
         except GFlowMusicError as exc:
-            record["state"] = "rejected"
+            set_run_state(record, RunState.REJECTED)
             record["error"] = exc.to_problem()
             self._save_quietly(record)
             exc.run_id = run_id
             raise
         except KeyboardInterrupt:
-            record["state"] = "ambiguous"
+            set_run_state(record, RunState.AMBIGUOUS)
             self._save_quietly(record)
             raise InterruptedRunError(
                 "Interrupted while submitting; whether the job started is unknown.",
@@ -513,7 +512,7 @@ class Runner:
                 hint=self._ambiguous_hint(run_id, None),
             ) from None
         record["job_id"] = job_id
-        record["state"] = "submitted"
+        set_run_state(record, RunState.SUBMITTED)
         try:
             self._runs.save(record)
         except OSError as exc:
@@ -539,10 +538,24 @@ class Runner:
                 hint="Nothing to resume and nothing was charged. Start a new `gflowmusic gen`.",
                 run_id=run_id,
             )
-        if state in ("submitting", "ambiguous") or (job_id is not None and job_id_unproven(record)):
+        if not is_run_state(state):
+            # A hand-edited or damaged journal: no guess about what was sent or charged.
+            known = [f"job {record['job_id']}"] if record.get("job_id") else []
+            known += [f"clip {t['clip_id']}" for t in record.get("takes", []) if t.get("clip_id")]
+            raise ConfigurationError(
+                f"Run {run_id} has an unknown state {state!r} in {self._runs.path(run_id)}.",
+                charged="maybe",
+                run_id=run_id,
+                hint=f"Known: {', '.join(known) or 'nothing'}. Fix the journal or check the web UI "
+                "(`gflowmusic conversations`). Do not submit again.",
+            )
+        if state in (RunState.SUBMITTING, RunState.AMBIGUOUS) or (
+            job_id is not None and job_id_unproven(record)
+        ):
             if job_id is None:
                 raise self._ambiguous_error(record)
-            record.update(job_id=job_id, job_id_from_user=True, last_event_id=None, state="submitted")
+            record.update(job_id=job_id, job_id_from_user=True, last_event_id=None)
+            set_run_state(record, RunState.SUBMITTED)
             record.pop("takes_unconfirmed", None)
             record["warnings"] = [w for w in record.get("warnings", []) if w != STREAM_GONE_WARNING]
             self._runs.save(record)
@@ -620,7 +633,7 @@ class Runner:
         """Rewrite *exc* for a run whose job was accepted: running the command again pays twice."""
         run_id = record["run_id"]
         exc.run_id = run_id
-        if record.get("state") == "failed":
+        if record.get("state") == RunState.FAILED:
             return  # terminal: there is nothing to resume
         exc.charged = "yes" if record.get("takes") else "maybe"
         resume_hint = f"Continue with `gflowmusic resume {run_id}`. Do not submit again."
@@ -643,9 +656,9 @@ class Runner:
         self._tried_downloads = set()
         self._workers = []
         try:
-            if record["state"] == "submitted":
+            if record["state"] == RunState.SUBMITTED:
                 self._stream(record, deadline, resumed=resumed)
-            if record["state"] in ("streamed", "done"):
+            if record["state"] in (RunState.STREAMED, RunState.DONE):
                 # Takes known from an earlier attempt (resume) start now, all in parallel.
                 self._launch(record)
                 self._drain()
@@ -654,7 +667,7 @@ class Runner:
                 self._metadata(record)
                 self._download(record)
                 if any(t.get("status") in USABLE for t in record["takes"]):
-                    record["state"] = "done"
+                    set_run_state(record, RunState.DONE)
                     self._save(record)
                     try:
                         record["credits_after"] = credits.result()
@@ -663,9 +676,9 @@ class Runner:
                     except GFlowMusicError:
                         pass
                 else:
-                    record["state"] = "failed"
+                    set_run_state(record, RunState.FAILED)
                 self._save(record)
-            if record["state"] == "failed":
+            if record["state"] == RunState.FAILED:
                 raise GenerationFailedError(self._failure_detail(record))
         except KeyboardInterrupt:
             self._stop_workers()
@@ -700,7 +713,7 @@ class Runner:
         """Start the early worker of every take that has none yet."""
         for take in record["takes"]:
             key = id(take)
-            if key not in self._early and take["status"] == "pending":
+            if key not in self._early and take["status"] == TakeStatus.PENDING:
                 self._early[key] = self._spawn(self._early_take, record, take)
 
     def _drain(self) -> None:
@@ -725,11 +738,11 @@ class Runner:
             if take.get("operation_id"):
                 status = self._client.song_status(take["operation_id"])
                 with self._lock:
-                    if take["status"] == "pending":
+                    if take["status"] == TakeStatus.PENDING:
                         self._apply_status(record, take, status)
-            elif take["status"] == "pending":
+            elif take["status"] == TakeStatus.PENDING:
                 with self._lock:
-                    take["status"] = "unknown"
+                    set_take_status(take, TakeStatus.UNKNOWN)
             if take["status"] in USABLE and take.get("clip_id") and self._wants_early_download(record, take):
                 self._download_take(record, take)
         except FATAL_ERRORS as exc:
@@ -822,17 +835,17 @@ class Runner:
 
         with self._lock:
             if record["takes"]:
-                record["state"] = "streamed"
+                set_run_state(record, RunState.STREAMED)
             elif record.get("takes_unconfirmed"):
-                record["state"] = "unconfirmed"
+                set_run_state(record, RunState.UNCONFIRMED)
                 self._progress("the progress stream expired before any take was announced")
             elif record.get("failed_calls") or record.get("stream_error"):
-                record["state"] = "failed"
+                set_run_state(record, RunState.FAILED)
             elif record.get("producer_text"):
-                record["state"] = "needs_input"
+                set_run_state(record, RunState.NEEDS_INPUT)
                 self._progress("the Producer replied with text only (no song was generated)")
             else:
-                record["state"] = "failed"
+                set_run_state(record, RunState.FAILED)
             self._save(record)
 
     def _stream_gone(self, record: dict[str, Any]) -> None:
@@ -938,8 +951,8 @@ class Runner:
                     "operation_id": operation_id,
                     "clip_id": clip_id,
                     "title": content.get("title"),
-                    "status": "pending",
-                    "download": "none",
+                    "status": TakeStatus.PENDING.value,
+                    "download": TakeDownload.NONE.value,
                     "path": None,
                     "error": None,
                 }
@@ -955,9 +968,9 @@ class Runner:
 
     def _poll(self, record: dict[str, Any], deadline: float) -> None:
         for take in record["takes"]:
-            if take["status"] == "pending" and not take.get("operation_id"):
-                take["status"] = "unknown"  # no operation to ask about; the download decides
-        pending = [t for t in record["takes"] if t["status"] == "pending"]
+            if take["status"] == TakeStatus.PENDING and not take.get("operation_id"):
+                set_take_status(take, TakeStatus.UNKNOWN)  # no operation to ask about; the download decides
+        pending = [t for t in record["takes"] if t["status"] == TakeStatus.PENDING]
         while pending:
             for take in list(pending):
                 if self._clock() > deadline:
@@ -974,29 +987,30 @@ class Runner:
 
     def _apply_status(self, record: dict[str, Any], take: dict[str, Any], status: dict[str, Any]) -> bool:
         """Fold one status answer into *take*; True when the take is settled (and saved)."""
-        state = str(status.get("status") or "").lower()
+        outcome = operation_outcome(status)
         with self._lock:
             take["progress"] = status.get("progress")
-            if state == "complete" and (take.get("clip_id") or status.get("clip_id")):
+            if outcome == "complete" and (take.get("clip_id") or status.get("clip_id")):
                 # The clip id from the stream wins: for an A/B pair the status of operation B
                 # has been seen to report variant A's clip id (live, 2026-12-10).
                 take["clip_id"] = take.get("clip_id") or status.get("clip_id")
-                take["status"] = "complete"
+                set_take_status(take, TakeStatus.COMPLETE)
                 self._progress(f"take {take['index']} is ready")
-            elif state == "complete":
+            elif outcome == "complete":
                 # Finished, yet nothing to download: say so instead of reporting success.
                 take["error"] = {
                     "type": "missing-clip-id",
                     "message": f"Operation {take['operation_id']} finished without a clip id.",
                 }
-                take["status"] = "failed"
+                set_take_status(take, TakeStatus.FAILED)
                 self._progress(f"take {take['index']} finished without a clip id")
-            elif state in FAILED_STATUSES or status.get("error_type"):
+            elif outcome == "failed":
+                state = str(status.get("status") or "").lower()
                 take["error"] = {
                     "type": status.get("error_type") or state,
                     "message": redact(str(status.get("error_message") or state)),
                 }
-                take["status"] = "failed"
+                set_take_status(take, TakeStatus.FAILED)
                 self._progress(f"take {take['index']} failed: {take['error']['type']}")
             else:
                 return False
@@ -1038,8 +1052,8 @@ class Runner:
         else:
             chosen = candidates if limit is None else candidates[:limit]
         for take in candidates:
-            if take not in chosen and take["download"] == "none":
-                take["download"] = "skipped"
+            if take not in chosen and take["download"] == TakeDownload.NONE:
+                set_take_download(take, TakeDownload.SKIPPED)
         todo = [t for t in chosen if t["clip_id"] not in self._tried_downloads]
         futures = [self._spawn(self._download_take, record, take) for take in todo]
         wait(futures)
@@ -1056,7 +1070,7 @@ class Runner:
         existing = Path(take["path"]) if take.get("path") else None
         if existing is not None and existing.is_file() and existing.stat().st_size > 0:
             with self._lock:
-                take["download"] = "ok"
+                set_take_download(take, TakeDownload.OK)
             return
         name = clip_filename(take.get("title"), take["clip_id"], audio_format)
         destination = Path(record["out_dir"]) / name
@@ -1069,7 +1083,7 @@ class Runner:
         except GFlowMusicError as exc:
             # Only what describes this file: the run-level fields come from the summary.
             with self._lock:
-                take["download"] = "failed"
+                set_take_download(take, TakeDownload.FAILED)
                 take["download_error"] = {
                     "title": exc.title,
                     "detail": exc.detail,
@@ -1079,12 +1093,13 @@ class Runner:
                 self._progress(f"take {take['index']}: download failed ({exc.title})")
         except OSError as exc:
             with self._lock:
-                take["download"] = "failed"
+                set_take_download(take, TakeDownload.FAILED)
                 take["download_error"] = {"title": "Could not write the file", "detail": str(exc)}
                 self._progress(f"take {take['index']}: could not write {destination}")
         else:
             with self._lock:
-                take.update(download="ok", path=str(destination), bytes=size, format=audio_format)
+                take.update(path=str(destination), bytes=size, format=audio_format)
+                set_take_download(take, TakeDownload.OK)
                 take.pop("download_error", None)
                 self._progress(f"take {take['index']}: saved {destination}")
         self._save(record)

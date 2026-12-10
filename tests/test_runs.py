@@ -355,6 +355,26 @@ def test_failed_download_is_partial_and_resume_retries_it(runner, fake, runs, tm
     assert fake.submits == 1 and runs.unfinished() == []
 
 
+def test_resume_fetches_a_deleted_file_again_and_reports_a_failure(runner, fake, runs, tmp_path):
+    summary = runner.start(request(tmp_path))
+    Path(summary["files"][0]).unlink()
+    fake.download_statuses[CLIP_A] = [500]
+    again = runner.resume(summary["run_id"])
+    assert again["status"] == "partial"
+    assert [t["download"] for t in again["takes"]] == ["failed", "ok"]
+    assert fake.submits == 1
+
+
+def test_a_take_without_an_operation_id_is_downloaded_as_unknown(runner, fake, tmp_path):
+    fake.streams = [
+        sse(("conversation_id", {"id": CONVERSATION}), song_return(1, None, CLIP_A), ("final", {}))
+    ]
+    summary = runner.start(request(tmp_path))
+    assert summary["status"] == "ok"
+    assert [(t["status"], t["download"]) for t in summary["takes"]] == [("unknown", "ok")]
+    assert not any("song-status" in r.url.path for r in fake.requests)
+
+
 def test_instrumental_warning_when_lyrics_are_attached(runner, fake, tmp_path):
     summary = runner.start(request(tmp_path, instrumental=True))
     assert summary["warnings"] == [
