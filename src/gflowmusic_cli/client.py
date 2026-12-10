@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import os
 import secrets
+import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -47,6 +48,10 @@ _RETRY_STATUSES = frozenset({502, 503, 504})
 _RETRY_DELAYS = (1.0, 3.0)
 #: The Producer can stay silent for a while between a tool call and its result.
 _STREAM_READ_TIMEOUT = 180.0
+
+
+class DownloadCancelled(Exception):
+    """A download stopped because the run is being abandoned (Ctrl-C or a fatal error)."""
 
 
 def _retry_after(response: httpx.Response) -> float | None:
@@ -242,8 +247,19 @@ class FlowMusicClient:
             raise WireFormatError("The clips response has no `clips` object.")
         return clips
 
-    def download(self, clip_id: str, audio_format: str, destination: Path) -> int:
-        """Save one clip to *destination* and return its size in bytes."""
+    def download(
+        self,
+        clip_id: str,
+        audio_format: str,
+        destination: Path,
+        *,
+        cancel: threading.Event | None = None,
+    ) -> int:
+        """Save one clip to *destination* and return its size in bytes.
+
+        Setting *cancel* (from another thread) stops the download at the next chunk with
+        :class:`DownloadCancelled`; the partial file is removed.
+        """
         if audio_format not in AUDIO_FORMATS:
             raise ConfigurationError(f"Unknown audio format {audio_format!r}.")
         what = f"download {clip_id}.{audio_format}"
@@ -253,7 +269,7 @@ class FlowMusicClient:
         for attempt in range(len(_RETRY_DELAYS) + 1):
             last = attempt == len(_RETRY_DELAYS)
             try:
-                size = self._download_once(clip_id, audio_format, partial, what)
+                size = self._download_once(clip_id, audio_format, partial, what, cancel)
             except (NetworkError, TransportTimeoutError):
                 if last:
                     raise
@@ -266,7 +282,9 @@ class FlowMusicClient:
             self._sleep(_RETRY_DELAYS[attempt])
         raise AssertionError("unreachable")
 
-    def _download_once(self, clip_id: str, audio_format: str, partial: Path, what: str) -> int:
+    def _download_once(
+        self, clip_id: str, audio_format: str, partial: Path, what: str, cancel: threading.Event | None
+    ) -> int:
         size = 0
         try:
             with self._http.stream(
@@ -283,7 +301,9 @@ class FlowMusicClient:
                 if kind.startswith("text/") or kind in ("application/json", "application/xml"):
                     raise WireFormatError(f"{what} returned {kind}, not audio.")
                 with open(partial, "wb") as handle:
-                    for chunk in response.iter_bytes():
+                    for chunk in response.iter_bytes(65536):
+                        if cancel is not None and cancel.is_set():
+                            raise DownloadCancelled(what)
                         handle.write(chunk)
                         size += len(chunk)
                     handle.flush()

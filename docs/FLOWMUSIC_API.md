@@ -134,6 +134,11 @@ A full real sample is in `reference/sse-sample.txt`, with lyrics truncated.
 - Poll every 3 to 5 s until `status == "complete"`. Treat any other terminal value as failure and show `error_type` and `error_message`.
   I only observed `complete`; I did not see the intermediate value names.
 - Timing observed: a direct HTTP run of an instrumental was **complete 22 s** after the POST. In the browser, songs with lyrics took about 40 to 60 s.
+- **Update 2026-12-10.** The `audio__create_song` tool-return arrives only once the audio is done (about 30 to 36 s after the
+  tool-call); the status is already `complete` on the first poll. The stream then runs on for about 4 s (text, `complete`,
+  `generated-title`, `suggestion`, `final`), so the CLI checks and downloads each take as soon as its tool-return arrives.
+- **A/B quirk (live 2026-12-10).** For a tool-return with `operation_id_b`/`clip_id_b`, the status of operation B answered with
+  variant **A's** `clip_id`. Trust the clip ids from the tool-return; use the status's `clip_id` only when the stream gave none.
 
 ### 3.4 Clip metadata
 
@@ -146,6 +151,9 @@ An unknown id comes back as `null` under its key (`{"clips": {"<id>": null}}`), 
 
 - `GET /__api/download/audio/{clip_id}?format=mp3|m4a|wav` (authenticated) returns the file bytes directly. All three were verified: `audio/mpeg`,
   `audio/mp4` and `audio/wav`. Songs are about 1 to 3 min. In one test the mp3 was about 128 to 160 kbps and the wav was 12 MB.
+- Speed (2.4 min clip, 2026-12-10): `mp3` is transcoded on request, about 3.2 s to the first byte and 4.4 s in all; `m4a` 1.8 s;
+  `wav` (28 MB) 4.4 s. The API's m4a/wav are remuxed with title/artist tags and cover art; the CDN copies
+  (`https://media.flowmusic.app/clips/{clip_id}.m4a|.wav`, no auth, no `.mp3`) are the bare files and come in 0.6 s / 2.2 s.
 - The public files need **no auth**: `https://storage.googleapis.com/producer-app-public/clips/{clip_id}.m4a` and `.wav`. These are the
   `audio_url` and `wav_url` values. Anyone with the clip id can fetch them.
 - Stems: the UI has "Get stems", which yields 4 m4a files or a `_stems.zip`. **The endpoint was not captured.** Record it with

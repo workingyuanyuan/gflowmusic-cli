@@ -194,7 +194,9 @@ def test_read_only_commands(invoke, fake, tmp_path):
     code, stdout, _ = invoke("download", CLIP_A, "--audio-format", "wav", "--out", "dl")
     payload = json.loads(stdout)
     assert code == 0 and payload["path"] == str(tmp_path / "dl" / "Paper-Boat-baba55e9.wav")
-    assert fake.requests[-1].url.params["format"] == "wav"
+    fetched = [r for r in fake.requests if "/download/audio/" in r.url.path]
+    assert [r.url.params["format"] for r in fetched] == ["wav"]
+    assert sorted(p.name for p in (tmp_path / "dl").iterdir()) == ["Paper-Boat-baba55e9.wav"]
 
     code, stdout, _ = invoke("models")
     assert code == 0 and json.loads(stdout)["models"][0]["public_name"] == "Lyria 3.5"

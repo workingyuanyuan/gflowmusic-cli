@@ -26,14 +26,16 @@ import json
 import math
 import re
 import secrets
+import threading
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future, wait
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from gflowmusic_cli.client import FlowMusicClient
+from gflowmusic_cli.client import DownloadCancelled, FlowMusicClient
 from gflowmusic_cli.errors import (
     AmbiguousSubmitError,
     AuthExpiredError,
@@ -56,7 +58,11 @@ from gflowmusic_cli.paths import ensure_private_dir, read_json, state_dir, write
 from gflowmusic_cli.sse import SSEEvent
 
 SCHEMA = 1
-POLL_INTERVAL = 4.0
+POLL_INTERVAL = 2.0
+#: After Ctrl-C or a fatal error, how long to let running downloads notice before leaving them.
+STOP_GRACE = 3.0
+#: Errors that end the run however many takes are left: the account or session is the problem.
+FATAL_ERRORS = (AuthExpiredError, AuthMissingError, ForbiddenError, RateLimitError)
 MAX_STREAM_RECONNECTS = 3
 #: A reply can hold two takes at about 5 credits each.
 MIN_CREDITS = 10
@@ -70,6 +76,27 @@ _RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SLUG = re.compile(r"[^\w]+", re.UNICODE)
 
 Progress = Callable[[str], None]
+
+
+def spawn(function: Callable[..., Any], *args: Any) -> Future[Any]:
+    """Run ``function(*args)`` in a daemon thread and return its future.
+
+    Not a ThreadPoolExecutor: its threads are joined at exit, so a download blocked on a
+    silent server would hold Ctrl-C hostage for up to the read timeout. A daemon thread is
+    simply dropped (its ``.part`` file and the atomic journal writes stay consistent).
+    """
+    future: Future[Any] = Future()
+
+    def run() -> None:
+        if not future.set_running_or_notify_cancel():
+            return
+        try:
+            future.set_result(function(*args))
+        except BaseException as exc:  # handed to whoever reads the future
+            future.set_exception(exc)
+
+    threading.Thread(target=run, name="gflowmusic-worker", daemon=True).start()
+    return future
 
 
 def now_iso() -> str:
@@ -342,6 +369,23 @@ class Runner:
         self._progress = progress
         self._sleep = sleep
         self._clock = clock
+        # Workers touch take dicts and save the journal; the main thread folds stream events.
+        # Every mutation of a run record and every save happen under this lock.
+        self._lock = threading.RLock()
+        self._workers: list[Future[Any]] = []
+        self._early: dict[int, Future[None]] = {}
+        self._cancel = threading.Event()
+        self._fatal: GFlowMusicError | None = None
+        self._tried_downloads: set[str] = set()
+
+    def _spawn(self, function: Callable[..., Any], *args: Any) -> Future[Any]:
+        future = spawn(function, *args)
+        self._workers.append(future)
+        return future
+
+    def _save(self, record: dict[str, Any]) -> None:
+        with self._lock:
+            self._runs.save(record)
 
     # -- entry points --------------------------------------------------------------------
 
@@ -530,7 +574,7 @@ class Runner:
     def _save_quietly(self, record: dict[str, Any]) -> None:
         """Save on an error path, where a second failure must not hide the first."""
         with contextlib.suppress(OSError):
-            self._runs.save(record)
+            self._save(record)
 
     @staticmethod
     def _accepted_error(exc: GFlowMusicError, record: dict[str, Any]) -> None:
@@ -554,28 +598,38 @@ class Runner:
 
     def _advance(self, record: dict[str, Any], deadline: float) -> dict[str, Any]:
         run_id = record["run_id"]
+        self._cancel.clear()
+        self._fatal = None
+        self._early = {}
+        self._tried_downloads = set()
+        self._workers = []
         try:
             if record["state"] == "submitted":
                 self._stream(record, deadline)
             if record["state"] in ("streamed", "done"):
+                # Takes known from an earlier attempt (resume) start now, all in parallel.
+                self._launch(record)
+                self._drain()
                 self._poll(record, deadline)
+                credits = self._spawn(self._credit_snapshot)
                 self._metadata(record)
                 self._download(record)
                 if any(t.get("status") in USABLE for t in record["takes"]):
                     record["state"] = "done"
-                    self._runs.save(record)
+                    self._save(record)
                     try:
-                        record["credits_after"] = self._credit_snapshot()
+                        record["credits_after"] = credits.result()
                     except ForbiddenError:
                         raise  # the account may be blocked: the caller must hear about it
                     except GFlowMusicError:
                         pass
                 else:
                     record["state"] = "failed"
-                self._runs.save(record)
+                self._save(record)
             if record["state"] == "failed":
                 raise GenerationFailedError(self._failure_detail(record))
         except KeyboardInterrupt:
+            self._stop_workers()
             self._save_quietly(record)
             raise InterruptedRunError(
                 "Interrupted; the run is saved.",
@@ -584,12 +638,82 @@ class Runner:
                 hint=f"Continue with `gflowmusic resume {run_id}`. Do not submit again.",
             ) from None
         except OSError as exc:
+            self._stop_workers()
             raise self._journal_error(record, exc) from exc
         except GFlowMusicError as exc:
+            self._stop_workers()
             self._save_quietly(record)
             self._accepted_error(exc, record)
             raise
+        finally:
+            self._stop_workers()
         return summarize(record)
+
+    # -- parallel takes ------------------------------------------------------------------
+
+    def _stop_workers(self) -> None:
+        """Abandon running downloads; give them a moment to clean up, then leave them."""
+        if any(not f.done() for f in self._workers):
+            self._cancel.set()
+            wait(self._workers, timeout=STOP_GRACE)
+
+    def _launch(self, record: dict[str, Any]) -> None:
+        """Start the early worker of every take that has none yet."""
+        for take in record["takes"]:
+            key = id(take)
+            if key not in self._early and take["status"] == "pending":
+                self._early[key] = self._spawn(self._early_take, record, take)
+
+    def _drain(self) -> None:
+        """Wait for the early workers; an account-level error they met ends the run here."""
+        wait(list(self._early.values()))
+        self._raise_fatal()
+
+    def _raise_fatal(self) -> None:
+        if self._fatal is not None:
+            raise self._fatal
+
+    def _early_take(self, record: dict[str, Any], take: dict[str, Any]) -> None:
+        """Check one take as soon as it is announced, and download it if it is ready.
+
+        No sleeping and no deadline here: a take that is still generating is left to the
+        main thread's polling pass. Errors other than account-level ones are left to that
+        pass too, which reports them as it always has.
+        """
+        try:
+            if self._cancel.is_set():
+                return
+            if take.get("operation_id"):
+                status = self._client.song_status(take["operation_id"])
+                with self._lock:
+                    if take["status"] == "pending":
+                        self._apply_status(record, take, status)
+            elif take["status"] == "pending":
+                with self._lock:
+                    take["status"] = "unknown"
+            if take["status"] in USABLE and take.get("clip_id") and self._wants_early_download(record, take):
+                self._download_take(record, take)
+        except FATAL_ERRORS as exc:
+            with self._lock:
+                if self._fatal is None:
+                    self._fatal = exc
+            self._cancel.set()
+        except (GFlowMusicError, DownloadCancelled, OSError):
+            pass
+        except BaseException:  # a worker must never take the process down
+            pass
+
+    @staticmethod
+    def _wants_early_download(record: dict[str, Any], take: dict[str, Any]) -> bool:
+        """Whether *take* is certain to be among the takes the run downloads.
+
+        The first *limit* takes by index are always among the first *limit* usable ones, so
+        downloading them early never fetches a file the final pass would have skipped.
+        """
+        if not record.get("download", True):
+            return False
+        limit = record.get("download_limit")
+        return limit is None or int(take.get("index") or 0) <= limit
 
     def _failure_detail(self, record: dict[str, Any]) -> str:
         reasons = [
@@ -625,7 +749,11 @@ class Runner:
             try:
                 cursor = record.get("last_event_id") or "0"
                 for event in self._client.stream_events(record["job_id"], cursor):
-                    if self._on_event(record, event):
+                    with self._lock:
+                        done = self._on_event(record, event)
+                    self._launch(record)
+                    self._raise_fatal()
+                    if done:
                         finished = True
                         break
                     if self._clock() > deadline:
@@ -633,7 +761,7 @@ class Runner:
                             "The Producer was still working when the time limit passed.", next_action="wait"
                         )
             except (NetworkError, TransportTimeoutError):
-                self._runs.save(record)
+                self._save(record)
                 failures += 1
                 if failures > MAX_STREAM_RECONNECTS or self._clock() > deadline:
                     raise
@@ -645,15 +773,16 @@ class Runner:
                     raise
                 # The stream is gone. Fetch the takes it had announced, but do not call the
                 # list complete: a take announced after the saved cursor would be missing.
-                record["takes_unconfirmed"] = True
                 warning = (
                     "The progress stream was no longer available on resume, so a take announced "
                     "after the interruption may be missing from this list."
                 )
-                if warning not in record["warnings"]:
-                    record["warnings"].append(warning)
+                with self._lock:
+                    record["takes_unconfirmed"] = True
+                    if warning not in record["warnings"]:
+                        record["warnings"].append(warning)
                 finished = True
-            self._runs.save(record)
+            self._save(record)
             if finished or record.get("producer_complete"):
                 break
             failures += 1
@@ -661,16 +790,17 @@ class Runner:
                 raise NetworkError("The progress stream ended before the Producer finished.")
             self._sleep(2.0 * failures)
 
-        if record["takes"]:
-            record["state"] = "streamed"
-        elif record.get("failed_calls") or record.get("stream_error"):
-            record["state"] = "failed"
-        elif record.get("producer_text"):
-            record["state"] = "needs_input"
-            self._progress("the Producer replied with text only (no song was generated)")
-        else:
-            record["state"] = "failed"
-        self._runs.save(record)
+        with self._lock:
+            if record["takes"]:
+                record["state"] = "streamed"
+            elif record.get("failed_calls") or record.get("stream_error"):
+                record["state"] = "failed"
+            elif record.get("producer_text"):
+                record["state"] = "needs_input"
+                self._progress("the Producer replied with text only (no song was generated)")
+            else:
+                record["state"] = "failed"
+            self._save(record)
 
     def _on_event(self, record: dict[str, Any], event: SSEEvent) -> bool:
         """Fold one stream event into the journal. True means the stream is over.
@@ -694,7 +824,7 @@ class Runner:
         if event.event == "conversation_id":
             if data.get("id"):
                 record["conversation_id"] = data["id"]
-                self._runs.save(record)
+                self._save(record)
         elif event.event == "generated-title":
             record["conversation_title"] = data.get("title")
         elif event.event == "complete":
@@ -735,7 +865,7 @@ class Runner:
             record["producer_text"] = "\n\n".join(str(text) for _, text in ordered if text)
         else:
             return
-        self._runs.save(record)
+        self._save(record)
 
     def _add_takes(self, record: dict[str, Any], content: dict[str, Any], raw: Any) -> None:
         takes: list[dict[str, Any]] = record["takes"]
@@ -789,33 +919,42 @@ class Runner:
                         next_action="wait",
                     )
                 status = self._client.song_status(take["operation_id"])
-                state = str(status.get("status") or "").lower()
-                take["progress"] = status.get("progress")
-                if state == "complete" and (status.get("clip_id") or take.get("clip_id")):
-                    take["clip_id"] = status.get("clip_id") or take.get("clip_id")
-                    take["status"] = "complete"
-                    self._progress(f"take {take['index']} is ready")
-                elif state == "complete":
-                    # Finished, yet nothing to download: say so instead of reporting success.
-                    take["error"] = {
-                        "type": "missing-clip-id",
-                        "message": f"Operation {take['operation_id']} finished without a clip id.",
-                    }
-                    take["status"] = "failed"
-                    self._progress(f"take {take['index']} finished without a clip id")
-                elif state in FAILED_STATUSES or status.get("error_type"):
-                    take["error"] = {
-                        "type": status.get("error_type") or state,
-                        "message": redact(str(status.get("error_message") or state)),
-                    }
-                    take["status"] = "failed"
-                    self._progress(f"take {take['index']} failed: {take['error']['type']}")
-                else:
+                if not self._apply_status(record, take, status):
                     continue
                 pending.remove(take)
-                self._runs.save(record)
             if pending:
                 self._sleep(POLL_INTERVAL)
+
+    def _apply_status(self, record: dict[str, Any], take: dict[str, Any], status: dict[str, Any]) -> bool:
+        """Fold one status answer into *take*; True when the take is settled (and saved)."""
+        state = str(status.get("status") or "").lower()
+        with self._lock:
+            take["progress"] = status.get("progress")
+            if state == "complete" and (take.get("clip_id") or status.get("clip_id")):
+                # The clip id from the stream wins: for an A/B pair the status of operation B
+                # has been seen to report variant A's clip id (live, 2026-12-10).
+                take["clip_id"] = take.get("clip_id") or status.get("clip_id")
+                take["status"] = "complete"
+                self._progress(f"take {take['index']} is ready")
+            elif state == "complete":
+                # Finished, yet nothing to download: say so instead of reporting success.
+                take["error"] = {
+                    "type": "missing-clip-id",
+                    "message": f"Operation {take['operation_id']} finished without a clip id.",
+                }
+                take["status"] = "failed"
+                self._progress(f"take {take['index']} finished without a clip id")
+            elif state in FAILED_STATUSES or status.get("error_type"):
+                take["error"] = {
+                    "type": status.get("error_type") or state,
+                    "message": redact(str(status.get("error_message") or state)),
+                }
+                take["status"] = "failed"
+                self._progress(f"take {take['index']} failed: {take['error']['type']}")
+            else:
+                return False
+            self._save(record)
+            return True
 
     def _metadata(self, record: dict[str, Any]) -> None:
         wanted = [
@@ -840,8 +979,9 @@ class Runner:
             fields.pop("clip_id")
             fields.pop("conversation_id")
             fields["title"] = fields["title"] or take.get("title")
-            take.update(fields)
-        self._runs.save(record)
+            with self._lock:
+                take.update(fields)
+        self._save(record)
 
     def _download(self, record: dict[str, Any]) -> None:
         candidates = [t for t in record["takes"] if t["status"] in USABLE and t.get("clip_id")]
@@ -853,21 +993,35 @@ class Runner:
         for take in candidates:
             if take not in chosen and take["download"] == "none":
                 take["download"] = "skipped"
+        todo = [t for t in chosen if t["clip_id"] not in self._tried_downloads]
+        futures = [self._spawn(self._download_take, record, take) for take in todo]
+        wait(futures)
+        for future in futures:
+            future.result()  # an account-level error ends the run; the others are on the take
+
+    def _download_take(self, record: dict[str, Any], take: dict[str, Any]) -> None:
+        """Download one take and record the outcome on it. Safe to run in a worker thread."""
+        with self._lock:
+            if take["clip_id"] in self._tried_downloads:
+                return
+            self._tried_downloads.add(take["clip_id"])
         audio_format = record["audio_format"]
-        for take in chosen:
-            existing = Path(take["path"]) if take.get("path") else None
-            if existing is not None and existing.is_file() and existing.stat().st_size > 0:
+        existing = Path(take["path"]) if take.get("path") else None
+        if existing is not None and existing.is_file() and existing.stat().st_size > 0:
+            with self._lock:
                 take["download"] = "ok"
-                continue
-            destination = Path(record["out_dir"]) / clip_filename(
-                take.get("title"), take["clip_id"], audio_format
-            )
-            try:
-                size = self._client.download(take["clip_id"], audio_format, destination)
-            except (AuthExpiredError, AuthMissingError, ForbiddenError, RateLimitError):
-                raise
-            except GFlowMusicError as exc:
-                # Only what describes this file: the run-level fields come from the summary.
+            return
+        name = clip_filename(take.get("title"), take["clip_id"], audio_format)
+        destination = Path(record["out_dir"]) / name
+        try:
+            size = self._client.download(take["clip_id"], audio_format, destination, cancel=self._cancel)
+        except FATAL_ERRORS:
+            raise
+        except DownloadCancelled:
+            return  # the run is being abandoned; the take keeps its last journaled state
+        except GFlowMusicError as exc:
+            # Only what describes this file: the run-level fields come from the summary.
+            with self._lock:
                 take["download"] = "failed"
                 take["download_error"] = {
                     "title": exc.title,
@@ -876,12 +1030,14 @@ class Runner:
                     "exit_code": exc.exit_code,
                 }
                 self._progress(f"take {take['index']}: download failed ({exc.title})")
-            except OSError as exc:
+        except OSError as exc:
+            with self._lock:
                 take["download"] = "failed"
                 take["download_error"] = {"title": "Could not write the file", "detail": str(exc)}
                 self._progress(f"take {take['index']}: could not write {destination}")
-            else:
+        else:
+            with self._lock:
                 take.update(download="ok", path=str(destination), bytes=size, format=audio_format)
                 take.pop("download_error", None)
                 self._progress(f"take {take['index']}: saved {destination}")
-            self._runs.save(record)
+        self._save(record)

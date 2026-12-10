@@ -5,7 +5,9 @@ stdout carries exactly one document per command (JSON by default); progress goes
 
 from __future__ import annotations
 
+import contextlib
 import functools
+import os
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -28,6 +30,7 @@ from gflowmusic_cli.runs import (
     clip_filename,
     now_iso,
     run_brief,
+    spawn,
 )
 
 INSTRUMENTAL_SUFFIX = "Instrumental only: no vocals, no lyrics."
@@ -510,15 +513,29 @@ def download(obj: dict[str, Any], clip_id: str, audio_format: str, out_dir: Path
     """Download one clip as mp3, m4a or wav. Costs nothing."""
 
     def action() -> dict[str, Any]:
+        directory = out_dir.expanduser().resolve()
+        # The title (for the file name) and the audio are fetched at the same time; the file
+        # lands under a clip-only name and is renamed once the title is known.
+        staging = directory / f".{clip_filename(None, clip_id, audio_format)}.{os.getpid()}.download"
         with make_client() as client:
+            lookup = spawn(client.clips, [clip_id])
+            try:
+                size = client.download(clip_id, audio_format, staging)
+            except BaseException:
+                lookup.cancel()
+                raise
             title = None
             try:
-                entry = client.clips([clip_id]).get(clip_id)
+                entry = lookup.result().get(clip_id)
                 title = entry.get("title") if isinstance(entry, dict) else None
             except ConfigurationError:
                 pass
-            destination = out_dir.expanduser().resolve() / clip_filename(title, clip_id, audio_format)
-            size = client.download(clip_id, audio_format, destination)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    staging.unlink()
+                raise
+        destination = directory / clip_filename(title, clip_id, audio_format)
+        os.replace(staging, destination)
         out.progress(f"saved {destination}", quiet=obj["quiet"])
         return {
             "schema": 1,

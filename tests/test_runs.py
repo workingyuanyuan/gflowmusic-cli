@@ -1,4 +1,5 @@
 import stat
+import threading
 from pathlib import Path
 
 import httpx
@@ -612,3 +613,95 @@ def test_a_finished_operation_without_a_clip_id_is_not_a_success(client, fake, r
     fake.op_status[OP_A] = [{"status": "complete", "clip_id": None}]
     with pytest.raises(GenerationFailedError):
         Runner(client, runs, sleep=lambda _s: None).start(request(tmp_path))
+
+
+def test_status_of_variant_b_reporting_clip_a_keeps_clip_b(runner, fake, tmp_path):
+    # Seen live: the status of operation B answered with variant A's clip id.
+    fake.op_clips["op-b2"] = CLIP_A
+    fake.streams = [
+        sse(
+            ("conversation_id", {"id": "conv-1"}),
+            song_return(1, OP_A, CLIP_A, operation_id_b="op-b2", clip_id_b="clipb2000-b"),
+            ("complete", {}),
+            ("final", {}),
+        )
+    ]
+    summary = runner.start(request(tmp_path))
+    assert [t["clip_id"] for t in summary["takes"]] == [CLIP_A, "clipb2000-b"]
+    assert len(set(summary["files"])) == 2
+    assert fake.count("GET", "/download/audio/clipb2000-b") == 1
+
+
+def _held_stream(first: str, rest: str, released: threading.Event) -> httpx.Response:
+    """A stream that sends *first*, then waits (at most 5 s) for *released* before the rest."""
+
+    def body():
+        yield first.encode()
+        released.wait(5)
+        yield rest.encode()
+
+    return httpx.Response(200, content=body(), headers={"content-type": "text/event-stream"})
+
+
+def test_takes_download_while_the_stream_is_still_open(runner, fake, tmp_path):
+    downloaded = threading.Event()
+    first = sse(("conversation_id", {"id": "conv-1"}), song_return(1, OP_A, CLIP_A))
+    rest = "id: 9-0\nevent: complete\ndata: {}\n\nid: 10-0\nevent: final\ndata: {}\n\n"
+    fake.overrides[("GET", "/__api/messages/job-1/stream")] = lambda _r: _held_stream(first, rest, downloaded)
+
+    def download(_request):
+        downloaded.set()
+        return httpx.Response(200, content=b"ID3", headers={"content-type": "audio/mpeg"})
+
+    fake.overrides[("GET", f"/__api/download/audio/{CLIP_A}")] = download
+    summary = runner.start(request(tmp_path))
+    assert downloaded.is_set()
+    assert summary["status"] == "ok" and len(summary["files"]) == 1
+    assert fake.count("GET", f"/download/audio/{CLIP_A}") == 1  # not fetched a second time
+
+
+def test_a_403_met_by_a_worker_stops_the_run(runner, fake, tmp_path):
+    fake.download_statuses[CLIP_A] = [403]
+    with pytest.raises(ForbiddenError) as info:
+        runner.start(request(tmp_path))
+    assert info.value.charged in ("yes", "maybe")
+    assert fake.count("GET", f"/download/audio/{CLIP_A}") == 1  # never retried
+    assert fake.submits == 1
+
+
+def test_early_download_respects_the_download_limit(runner, fake, tmp_path):
+    summary = runner.start(request(tmp_path, download_limit=1))
+    assert fake.count("GET", f"/download/audio/{CLIP_B}") == 0
+    assert [t["download"] for t in summary["takes"]] == ["ok", "skipped"]
+
+
+def test_interrupt_does_not_wait_for_a_stuck_download(runner, fake, runs, tmp_path, monkeypatch):
+    import time
+
+    import gflowmusic_cli.runs as runs_module
+
+    released = threading.Event()
+
+    def stuck(_request):
+        released.wait(10)
+        return httpx.Response(200, content=b"ID3", headers={"content-type": "audio/mpeg"})
+
+    fake.overrides[("GET", f"/__api/download/audio/{CLIP_A}")] = stuck
+    real_wait = runs_module.wait
+
+    def ctrl_c_while_waiting(futures, timeout=None):
+        if timeout is None:
+            raise KeyboardInterrupt
+        return real_wait(futures, timeout)
+
+    monkeypatch.setattr(runs_module, "wait", ctrl_c_while_waiting)
+    monkeypatch.setattr(runs_module, "STOP_GRACE", 0.2)
+    began = time.monotonic()
+    try:
+        with pytest.raises(InterruptedRunError) as info:
+            runner.start(request(tmp_path))
+        assert time.monotonic() - began < 3
+        assert info.value.charged == "yes"
+        assert runs.load(info.value.run_id)["state"] == "streamed"
+    finally:
+        released.set()
