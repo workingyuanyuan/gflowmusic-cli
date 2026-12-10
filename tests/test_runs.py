@@ -714,6 +714,33 @@ def test_interrupt_while_saving_the_job_id_still_reports_it(client, fake, runs, 
     assert record["state"] == "submitted" and record["job_id"] == "job-1" and fake.submits == 1
 
 
+def test_interrupt_during_the_token_refresh_sends_nothing(runner, client, fake, runs, tmp_path, monkeypatch):
+    def interrupt():
+        raise KeyboardInterrupt
+
+    real = client.access_token
+    monkeypatch.setattr(client, "access_token", interrupt)
+    with pytest.raises(InterruptedRunError) as info:
+        runner.start(request(tmp_path, run_id="early"))
+    assert (info.value.charged, info.value.next_action) == ("no", "none")
+    assert runs.load("early")["state"] == "rejected" and fake.submits == 0
+    assert runs.unfinished() == []
+
+    monkeypatch.setattr(client, "access_token", real)
+    assert runner.start(request(tmp_path, run_id="early"))["status"] == "ok" and fake.submits == 1
+
+
+def test_interrupt_while_the_submission_is_sent_is_ambiguous(runner, fake, runs, tmp_path):
+    def interrupt(_request):
+        raise KeyboardInterrupt
+
+    fake.on_submit = interrupt
+    with pytest.raises(InterruptedRunError) as info:
+        runner.start(request(tmp_path, run_id="mid"))
+    assert info.value.charged == "maybe" and "--job-id" in info.value.hint
+    assert runs.load("mid")["state"] == "ambiguous" and fake.submits == 1
+
+
 def test_a_finished_operation_without_a_clip_id_is_not_a_success(client, fake, runs, tmp_path):
     fake.streams = [sse(("conversation_id", {"id": "c"}), song_return(1, OP_A, None), ("final", {}))]
     fake.op_status[OP_A] = [{"status": "complete", "clip_id": None}]

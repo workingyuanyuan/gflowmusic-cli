@@ -488,8 +488,11 @@ class Runner:
                 run_id=run_id,
                 hint="Nothing was submitted. Fix the disk problem and run the command again.",
             ) from exc
+        sending = False
         try:
-            job_id = self._client.submit(conversation_body(request))
+            token = self._client.access_token()  # may refresh the session: nothing is sent yet
+            sending = True
+            job_id = self._client.submit(conversation_body(request), token=token)
         except AmbiguousSubmitError as exc:
             set_run_state(record, RunState.AMBIGUOUS)
             self._save_quietly(record)
@@ -503,6 +506,18 @@ class Runner:
             exc.run_id = run_id
             raise
         except KeyboardInterrupt:
+            if not sending:
+                interrupted = InterruptedRunError(
+                    "Interrupted before the submission was sent; nothing was submitted.",
+                    charged="no",
+                    next_action="none",
+                    run_id=run_id,
+                    hint="Nothing was charged. Run the same command again.",
+                )
+                set_run_state(record, RunState.REJECTED)
+                record["error"] = interrupted.to_problem()
+                self._save_quietly(record)
+                raise interrupted from None
             set_run_state(record, RunState.AMBIGUOUS)
             self._save_quietly(record)
             raise InterruptedRunError(

@@ -22,7 +22,7 @@ class RunState(StrEnum):
     RESERVED = "reserved"  # written, nothing sent
     SUBMITTING = "submitting"  # the POST is in flight (found after a crash: outcome unknown)
     AMBIGUOUS = "ambiguous"  # the POST was sent, its outcome is unknown
-    REJECTED = "rejected"  # the POST never got a job id (refused, or failed before sending)
+    REJECTED = "rejected"  # refused, or stopped before anything was sent: nothing was charged
     SUBMITTED = "submitted"  # a job id is known; the progress stream is not finished
     STREAMED = "streamed"  # the Producer finished and takes are known
     NEEDS_INPUT = "needs_input"  # the Producer replied with text only (a question)

@@ -318,10 +318,17 @@ class FlowMusicClient:
 
     # -- the one write -------------------------------------------------------------------
 
-    def submit(self, body: dict[str, Any]) -> str:
-        """Start a Producer job and return its ``job_id``. Sent once, never retried."""
-        # May refresh the token; nothing has been sent yet.
-        headers = self._headers(self._store.access_token())
+    def access_token(self) -> str:
+        """A usable access token, refreshed first when needed. Sends nothing to Flow Music."""
+        return self._store.access_token()
+
+    def submit(self, body: dict[str, Any], *, token: str | None = None) -> str:
+        """Start a Producer job and return its ``job_id``. Sent once, never retried.
+
+        Pass *token* (from :meth:`access_token`) so that the caller knows a Ctrl-C during the
+        token refresh came before anything was sent.
+        """
+        headers = self._headers(token or self._store.access_token())
         what = "POST /conversation"
         try:
             with self._http.stream("POST", "/conversation", json=body, headers=headers) as response:
