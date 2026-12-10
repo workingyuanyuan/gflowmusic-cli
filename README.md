@@ -149,7 +149,13 @@ gflowmusic resume 20261130-141500-a1b2c3
 - 自己指定 `--run-id` 時，用同一個 id 再跑一次 `gen` 等同 `resume`，不會重複扣點——agent 重試時很有用。
   只有在上一次確定沒送出去（送出前就被拒絕或失敗）時，同一個 id 才會重新送出。
 - `resume` 時若進度串流已經不在（伺服器回 404），CLI 會下載已知的 take，但回報 `partial`（exit 21）：
-  中斷之後才宣布的 take 可能不在清單裡，請到網頁確認。
+  中斷之後才宣布的 take 可能不在清單裡，請到網頁確認。若串流消失時連一個 take 都還沒宣布，run 會
+  轉為 `unconfirmed`，同樣回報 `partial`（exit 21，`charged: maybe`），之後不再出現在 `gflowmusic resume`
+  清單裡：這個 job 做了什麼 CLI 已無從得知，請到網頁或用 `gflowmusic conversations` 確認，再
+  `gflowmusic download <clip_id>`。
+  剛送出就遇到 404 時不會定案，run 留在可 `resume` 的狀態。
+- 用 `--job-id` 指定的 job 若一個事件都沒傳來串流就已不在，CLI 分不出是 id 打錯還是串流過期，同樣轉為
+  `unconfirmed`；這種情況（且只有這種情況）可以再用另一個 `--job-id` 接續。
 - 若送出當下就斷線、連 job id 都沒拿到，會得到 exit 47（`charged: maybe`）。這時**不要盲目重送**：
   先用 `gflowmusic conversations` 或網頁確認歌有沒有生成。CLI 不會自己猜是哪個 job；確認之後用
   `gflowmusic resume <run_id> --job-id <job_id>` 接續，或直接 `gflowmusic download <clip_id>`。

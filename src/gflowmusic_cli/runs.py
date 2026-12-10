@@ -14,6 +14,7 @@ Journal states:
 ``submitted``    a job id is known; the progress stream is not finished
 ``streamed``     the Producer finished and takes are known
 ``needs_input``  the Producer replied with text only (a question)
+``unconfirmed``  the stream expired before any take was announced: what the job made is unknown
 ``done``         takes were polled and the requested downloads attempted
 ``failed``       the job produced no usable take
 """
@@ -126,6 +127,22 @@ def _as_dict(value: Any) -> dict[str, Any]:
 
 # Journal states in which the submit request never left this machine.
 NEVER_SENT = ("reserved", "rejected")
+STREAM_GONE_WARNING = (
+    "The progress stream was no longer available on resume, so a take announced "
+    "after the interruption may be missing from this list."
+)
+
+
+def job_id_unproven(record: dict[str, Any]) -> bool:
+    """An ``unconfirmed`` run whose job id came from `resume --job-id` and never sent an event.
+
+    The id may simply be wrong, so another one may still be given for the run.
+    """
+    return (
+        record.get("state") == "unconfirmed"
+        and bool(record.get("job_id_from_user"))
+        and record.get("last_event_id") is None
+    )
 
 
 def _unwrap(value: Any) -> Any:
@@ -312,7 +329,29 @@ def summarize(record: dict[str, Any]) -> dict[str, Any]:
     }
     if record.get("stream_error"):
         warnings.append(f"The Producer reported an error: {record['stream_error']}")
-    if record.get("state") == "needs_input":
+    if record.get("state") == "unconfirmed":
+        conversation = record.get("conversation_id")
+        where = f"conversation {conversation}" if conversation else "the newest conversation"
+        recheck = (
+            f" If job {record.get('job_id')} is not this run's, give the right one with "
+            f"`gflowmusic resume {run_id} --job-id <job_id>`."
+            if job_id_unproven(record)
+            else ""
+        )
+        summary.update(
+            status="partial",
+            takes=[],
+            files=[],
+            charged="maybe",
+            next_action="reconcile",
+            remediation_hint=(
+                f"The progress stream of job {record.get('job_id')} expired before any take was "
+                f"announced, so what it made is unknown. Do not submit again: open {where} in the web "
+                "UI (or `gflowmusic conversations`) and fetch any take with `gflowmusic download <clip_id>`."
+                + recheck
+            ),
+        )
+    elif record.get("state") == "needs_input":
         conversation = record.get("conversation_id") or "<conversation_id>"
         summary.update(
             status="needs_input",
@@ -489,7 +528,7 @@ class Runner:
                 hint=f"Continue with `gflowmusic resume {run_id} --job-id {job_id}`. Do not submit again.",
             ) from None
         self._progress(f"run {run_id}: job {job_id} accepted")
-        return self._advance(record, self._clock() + request.timeout)
+        return self._advance(record, self._clock() + request.timeout, resumed=False)
 
     def _resume_locked(self, run_id: str, *, timeout: float, job_id: str | None) -> dict[str, Any]:
         record = self._runs.load(run_id)
@@ -500,19 +539,19 @@ class Runner:
                 hint="Nothing to resume and nothing was charged. Start a new `gflowmusic gen`.",
                 run_id=run_id,
             )
-        if state in ("submitting", "ambiguous"):
+        if state in ("submitting", "ambiguous") or (job_id is not None and job_id_unproven(record)):
             if job_id is None:
                 raise self._ambiguous_error(record)
-            record["job_id"] = job_id
-            record["last_event_id"] = None
-            record["state"] = "submitted"
+            record.update(job_id=job_id, job_id_from_user=True, last_event_id=None, state="submitted")
+            record.pop("takes_unconfirmed", None)
+            record["warnings"] = [w for w in record.get("warnings", []) if w != STREAM_GONE_WARNING]
             self._runs.save(record)
             self._progress(f"run {run_id}: continuing with job {job_id}")
         elif job_id is not None and job_id != record.get("job_id"):
             raise ConfigurationError(
                 f"Run {run_id} already belongs to job {record.get('job_id')}.", run_id=run_id
             )
-        return self._advance(record, self._clock() + timeout)
+        return self._advance(record, self._clock() + timeout, resumed=True)
 
     # -- errors with run context ---------------------------------------------------------
 
@@ -596,7 +635,7 @@ class Runner:
 
     # -- workflow ------------------------------------------------------------------------
 
-    def _advance(self, record: dict[str, Any], deadline: float) -> dict[str, Any]:
+    def _advance(self, record: dict[str, Any], deadline: float, *, resumed: bool) -> dict[str, Any]:
         run_id = record["run_id"]
         self._cancel.clear()
         self._fatal = None
@@ -605,7 +644,7 @@ class Runner:
         self._workers = []
         try:
             if record["state"] == "submitted":
-                self._stream(record, deadline)
+                self._stream(record, deadline, resumed=resumed)
             if record["state"] in ("streamed", "done"):
                 # Takes known from an earlier attempt (resume) start now, all in parallel.
                 self._launch(record)
@@ -742,7 +781,7 @@ class Runner:
 
     # -- stream --------------------------------------------------------------------------
 
-    def _stream(self, record: dict[str, Any], deadline: float) -> None:
+    def _stream(self, record: dict[str, Any], deadline: float, *, resumed: bool) -> None:
         failures = 0
         while True:
             finished = False
@@ -769,18 +808,9 @@ class Runner:
                 self._sleep(2.0 * failures)
                 continue
             except ConfigurationError as exc:
-                if exc.status != 404 or not record["takes"]:
-                    raise
-                # The stream is gone. Fetch the takes it had announced, but do not call the
-                # list complete: a take announced after the saved cursor would be missing.
-                warning = (
-                    "The progress stream was no longer available on resume, so a take announced "
-                    "after the interruption may be missing from this list."
-                )
-                with self._lock:
-                    record["takes_unconfirmed"] = True
-                    if warning not in record["warnings"]:
-                        record["warnings"].append(warning)
+                if exc.status != 404 or not resumed:
+                    raise  # a job submitted moments ago: leave it for `resume` to judge
+                self._stream_gone(record)
                 finished = True
             self._save(record)
             if finished or record.get("producer_complete"):
@@ -793,6 +823,9 @@ class Runner:
         with self._lock:
             if record["takes"]:
                 record["state"] = "streamed"
+            elif record.get("takes_unconfirmed"):
+                record["state"] = "unconfirmed"
+                self._progress("the progress stream expired before any take was announced")
             elif record.get("failed_calls") or record.get("stream_error"):
                 record["state"] = "failed"
             elif record.get("producer_text"):
@@ -801,6 +834,20 @@ class Runner:
             else:
                 record["state"] = "failed"
             self._save(record)
+
+    def _stream_gone(self, record: dict[str, Any]) -> None:
+        """Settle a run whose progress stream the server no longer has (404 on resume).
+
+        Every later attempt would meet the same 404, so the run must leave ``submitted`` here.
+        Keep what the stream had announced, but do not call the take list complete: a take
+        announced after the saved cursor would be missing.
+        """
+        if record.get("producer_complete"):
+            return  # every part comes before `complete`: the journal already holds it all
+        with self._lock:
+            record["takes_unconfirmed"] = True
+            if STREAM_GONE_WARNING not in record["warnings"]:
+                record["warnings"].append(STREAM_GONE_WARNING)
 
     def _on_event(self, record: dict[str, Any], event: SSEEvent) -> bool:
         """Fold one stream event into the journal. True means the stream is over.

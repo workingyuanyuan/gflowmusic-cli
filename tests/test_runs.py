@@ -552,6 +552,92 @@ def test_stream_gone_on_resume_but_takes_are_known(client, fake, runs, tmp_path)
     assert "could not be confirmed" in summary["remediation_hint"]
 
 
+def _gone(_request):
+    return httpx.Response(404)
+
+
+def test_stream_gone_before_any_take_leaves_submitted_for_good(client, fake, runs, tmp_path):
+    fake.streams = [sse(("conversation_id", {"id": "c"}))]  # ends early, every time
+    with pytest.raises(NetworkError) as info:
+        Runner(client, runs, sleep=lambda _s: None).start(request(tmp_path))
+    run_id = info.value.run_id
+    fake.overrides[("GET", "/__api/messages/job-1/stream")] = _gone
+
+    summary = Runner(client, runs, sleep=lambda _s: None).resume(run_id)
+    # Not "failed": the job may have made songs that were announced after the cursor.
+    assert (summary["status"], summary["charged"], summary["next_action"]) == (
+        "partial",
+        "maybe",
+        "reconcile",
+    )
+    assert summary["takes"] == [] and "conversation c" in summary["remediation_hint"]
+    assert runs.load(run_id)["state"] == "unconfirmed" and runs.unfinished() == []
+
+    streams = fake.count("GET", "/stream")
+    again = Runner(client, runs, sleep=lambda _s: None).resume(run_id)
+    assert again["status"] == "partial" and fake.count("GET", "/stream") == streams  # settled, no loop
+    assert fake.submits == 1
+
+
+def test_stream_gone_after_complete_keeps_the_question(client, fake, runs, tmp_path):
+    fake.streams = [sse(("conversation_id", {"id": "c"}))]
+    with pytest.raises(NetworkError) as info:
+        Runner(client, runs, sleep=lambda _s: None).start(request(tmp_path))
+    run_id = info.value.run_id
+    record = runs.load(run_id)  # as an interrupt just after `complete` leaves it
+    record.update(producer_complete=True, producer_text="Shall I record it?")
+    runs.save(record)
+    fake.overrides[("GET", "/__api/messages/job-1/stream")] = _gone
+
+    summary = Runner(client, runs, sleep=lambda _s: None).resume(run_id)
+    assert summary["status"] == "needs_input" and summary["question"] == "Shall I record it?"
+
+
+def test_a_given_job_id_with_no_stream_settles_but_can_be_corrected(runner, fake, runs, tmp_path):
+    fake.on_submit = lambda _r: httpx.Response(504)
+    with pytest.raises(AmbiguousSubmitError) as info:
+        runner.start(request(tmp_path))
+    run_id = info.value.run_id
+    fake.overrides[("GET", "/__api/messages/job-typo/stream")] = _gone
+
+    # A wrong id and a right one whose stream expired look alike: settle, but allow another id.
+    summary = runner.resume(run_id, job_id="job-typo")
+    assert (summary["status"], summary["charged"], summary["job_id"]) == ("partial", "maybe", "job-typo")
+    assert f"gflowmusic resume {run_id} --job-id <job_id>" in summary["remediation_hint"]
+    assert runs.load(run_id)["state"] == "unconfirmed" and runs.unfinished() == []
+
+    summary = runner.resume(run_id, job_id="job-1")
+    assert summary["status"] == "ok" and summary["job_id"] == "job-1" and fake.submits == 1
+    assert summary["warnings"] == [] and "takes_unconfirmed" not in runs.load(run_id)
+    with pytest.raises(ConfigurationError):  # proven by its events: no longer replaceable
+        runner.resume(run_id, job_id="job-typo")
+
+
+def test_a_server_job_id_cannot_be_replaced_after_its_stream_expired(client, fake, runs, tmp_path):
+    fake.streams = [sse(("conversation_id", {"id": "c"}))]
+    with pytest.raises(NetworkError) as info:
+        Runner(client, runs, sleep=lambda _s: None).start(request(tmp_path))
+    run_id = info.value.run_id
+    fake.overrides[("GET", "/__api/messages/job-1/stream")] = _gone
+    summary = Runner(client, runs, sleep=lambda _s: None).resume(run_id)
+    assert "--job-id" not in summary["remediation_hint"]
+    with pytest.raises(ConfigurationError):
+        Runner(client, runs, sleep=lambda _s: None).resume(run_id, job_id="job-other")
+
+
+def test_a_404_right_after_submitting_is_left_for_resume(runner, fake, runs, tmp_path):
+    fake.overrides[("GET", "/__api/messages/job-1/stream")] = _gone
+    with pytest.raises(ConfigurationError) as info:
+        runner.start(request(tmp_path))
+    error = info.value
+    assert error.charged == "maybe" and f"gflowmusic resume {error.run_id}" in error.hint
+    assert runs.load(error.run_id)["state"] == "submitted"  # may be a passing glitch: not settled
+
+    del fake.overrides[("GET", "/__api/messages/job-1/stream")]
+    summary = runner.resume(error.run_id)
+    assert summary["status"] == "ok" and fake.submits == 1
+
+
 def test_text_parts_are_joined_in_order(runner, fake, tmp_path):
     fake.streams = [
         sse(
