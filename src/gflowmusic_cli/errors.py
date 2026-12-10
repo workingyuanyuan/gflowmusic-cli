@@ -154,14 +154,6 @@ class BrowserError(GFlowMusicError):
     exit_code = 15
 
 
-class PartialError(GFlowMusicError):
-    slug = "partial"
-    title = "Some takes or downloads failed"
-    exit_code = EXIT_PARTIAL
-    charged = "yes"
-    next_action = "reconcile"
-
-
 class GenerationFailedError(GFlowMusicError):
     slug = "generation-failed"
     title = "Flow Music did not produce audio"
