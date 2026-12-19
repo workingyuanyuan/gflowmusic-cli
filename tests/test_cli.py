@@ -90,6 +90,16 @@ def test_usage_errors_exit_2_and_submit_nothing(invoke, fake, tmp_path, args):
     assert code == 2 and fake.requests == []
 
 
+@pytest.mark.parametrize("args", [("gen", "a song"), ("follow", "conv-1", "a variation")])
+def test_empty_run_id_is_rejected_before_submission(invoke, fake, runs, args):
+    code, stdout, _ = invoke(*args, "--run-id", "", "--no-download")
+    assert code == 11
+    error = json.loads(stdout)["error"]
+    assert (error["charged"], error["next_action"]) == ("no", "fix_input")
+    assert fake.requests == []
+    assert not list(runs.directory.glob("*.json"))
+
+
 def test_question_exits_46(invoke, fake):
     fake.streams = [
         sse(

@@ -429,7 +429,7 @@ class Runner:
 
     def start(self, request: RunRequest) -> dict[str, Any]:
         """Submit *request* once and see it through. Reusing a run id resumes that run."""
-        run_id = request.run_id or new_run_id()
+        run_id = new_run_id() if request.run_id is None else request.run_id
         with self._runs.lock(run_id):
             if not self._runs.exists(run_id):
                 return self._start_locked(run_id, request)
