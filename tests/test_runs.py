@@ -805,3 +805,22 @@ def test_interrupt_does_not_wait_for_a_stuck_download(runner, fake, runs, tmp_pa
         assert runs.load(info.value.run_id)["state"] == "streamed"
     finally:
         released.set()
+
+
+def test_lyria4_tool_names_are_collected(runner, fake, tmp_path):
+    fake.streams = [
+        sse(
+            ("conversation_id", {"id": "conv-1"}),
+            part(1, "tool-return", tool_name="lyria__write_song_plan",
+                 content={"title": "Paper Boat", "lyrics": "[Verse]\nla la", "song_plan_id": "plan-1"}),
+            part(2, "tool-return", tool_name="lyria__generate_song",
+                 content={"status": "success", "operation_id": OP_A, "clip_id": CLIP_A, "title": "Paper Boat",
+                          "operation_id_b": None, "clip_id_b": None, "song_plan_id": "plan-1"}),
+            ("complete", {}),
+            ("final", {}),
+        )
+    ]
+    summary = runner.start(request(tmp_path, model="Lyria 4"))
+    assert summary["status"] == "ok"
+    assert [t["clip_id"] for t in summary["takes"]] == [CLIP_A]
+    assert len(summary["files"]) == 1

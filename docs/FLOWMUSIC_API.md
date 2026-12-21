@@ -65,6 +65,8 @@ add no batch loops or account rotation.
 
 Flow Music is chat-first. You send a prompt to the "Producer" agent, and it decides which tools to call. Typical tools are `lyrics__create`
 then `audio__create_song`, sometimes twice to make two takes. For an instrumental prompt it calls `audio__create_song` alone.
+With Lyria 4 (live 2026-12-21) the tools are `lyria__write_song_plan` then `lyria__generate_song` (once, one take seen); their tool-returns
+have the same shape plus a `song_plan_id`.
 
 ### 3.1 Start a job
 

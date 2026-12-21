@@ -392,6 +392,12 @@ def summarize(record: dict[str, Any]) -> dict[str, Any]:
     return summary
 
 
+# The Producer's tool names differ by model: Lyria 3.5 calls lyrics__create then audio__create_song;
+# Lyria 4 calls lyria__write_song_plan then lyria__generate_song. The tool-returns have the same shape.
+SONG_TOOLS = frozenset({"audio__create_song", "lyria__generate_song"})
+LYRICS_TOOLS = frozenset({"lyrics__create", "lyria__write_song_plan"})
+
+
 class Runner:
     def __init__(
         self,
@@ -915,19 +921,19 @@ class Runner:
         part = data["part"]
         kind = part.get("part_kind")
         tool = part.get("tool_name")
-        if kind == "tool-call" and tool == "audio__create_song":
+        if kind == "tool-call" and tool in SONG_TOOLS:
             if record.get("instrumental") and _as_dict(part.get("args")).get("lyrics_id"):
                 warning = "--instrumental was requested, but the Producer attached lyrics to a take."
                 if warning not in record["warnings"]:
                     record["warnings"].append(warning)
             self._progress("the Producer requested a song")
-        elif kind == "tool-call" and tool == "lyrics__create":
+        elif kind == "tool-call" and tool in LYRICS_TOOLS:
             self._progress("the Producer is writing lyrics")
             return
-        elif kind == "tool-return" and tool == "lyrics__create":
+        elif kind == "tool-return" and tool in LYRICS_TOOLS:
             content = _as_dict(part.get("content"))
             record["lyrics"] = {k: content.get(k) for k in ("title", "lyrics", "sound_prompt", "lyrics_id")}
-        elif kind == "tool-return" and tool == "audio__create_song":
+        elif kind == "tool-return" and tool in SONG_TOOLS:
             self._add_takes(record, _as_dict(part.get("content")), part.get("content"))
         elif kind == "text":
             texts = record.setdefault("texts", {})
