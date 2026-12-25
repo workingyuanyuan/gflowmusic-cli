@@ -98,8 +98,6 @@ def run_command(
     except KeyboardInterrupt:
         click.echo("interrupted", err=True)
         sys.exit(130)
-    except click.ClickException:
-        raise
     except Exception as exc:
         if os.environ.get("GFLOWMUSIC_DEBUG"):
             click.echo(redact(traceback.format_exc()), err=True)
