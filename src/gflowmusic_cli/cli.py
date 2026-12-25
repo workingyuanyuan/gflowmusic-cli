@@ -48,12 +48,8 @@ def make_client() -> FlowMusicClient:
     return FlowMusicClient(make_store())
 
 
-def make_runs() -> RunStore:
-    return RunStore()
-
-
 def make_runner(quiet: bool) -> Runner:
-    return Runner(make_client(), make_runs(), progress=lambda message: out.progress(message, quiet=quiet))
+    return Runner(make_client(), RunStore(), progress=lambda message: out.progress(message, quiet=quiet))
 
 
 # -- shared options ------------------------------------------------------------------------
@@ -388,7 +384,7 @@ def follow(
     Use it to answer the Producer's question or to ask for a variation ("make an
     instrumental version of the first take").
     """
-    current = clip_id or make_runs().latest_clip_for_conversation(conversation_id)
+    current = clip_id or RunStore().latest_clip_for_conversation(conversation_id)
     request = _build_request(
         kind="follow", prompt=message, conversation_id=conversation_id, current_clip_id=current, **options
     )
@@ -419,7 +415,7 @@ def resume(
             raise click.UsageError("--job-id needs a RUN_ID.")
 
         def listing() -> dict[str, Any]:
-            return {"schema": 1, "status": "ok", "runs": [run_brief(r) for r in make_runs().unfinished()]}
+            return {"schema": 1, "status": "ok", "runs": [run_brief(r) for r in RunStore().unfinished()]}
 
         out.run_command(
             output_format,
