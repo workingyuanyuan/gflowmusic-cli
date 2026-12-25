@@ -267,7 +267,6 @@ def test_chrome_is_started_without_a_window_never_on_the_site(monkeypatch):
     monkeypatch.setattr(bootstrap_module.subprocess, "Popen", popen)
     bootstrap_module._launch_chrome(2)
     assert seen == [["/usr/bin/agent-chrome", "2", "serve", "--no-startup-window"]]
-    assert not any("flowmusic" in argument for argument in seen[0])
 
 
 def test_close_only_talks_to_the_pinned_websocket(monkeypatch):
