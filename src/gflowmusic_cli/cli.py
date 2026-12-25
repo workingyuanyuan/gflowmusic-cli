@@ -17,7 +17,7 @@ import click
 
 from gflowmusic_cli import __version__
 from gflowmusic_cli import output as out
-from gflowmusic_cli.auth import Session, SessionStore
+from gflowmusic_cli.auth import SessionStore
 from gflowmusic_cli.client import AUDIO_FORMATS, DEFAULT_MODEL, FlowMusicClient, token_is_accepted
 from gflowmusic_cli.errors import AuthMissingError, ConfigurationError, TransportTimeoutError
 from gflowmusic_cli.runs import (
@@ -46,11 +46,6 @@ def make_store() -> SessionStore:
 
 def make_client() -> FlowMusicClient:
     return FlowMusicClient(make_store())
-
-
-def session_is_accepted(session: Session) -> bool:
-    """Whether Flow Music accepts the session's access token right now (a free read)."""
-    return token_is_accepted(session.access_token)
 
 
 def make_runs() -> RunStore:
@@ -275,7 +270,7 @@ def auth_bootstrap(
             profile=profile,
             cdp_port=cdp_port,
             switch_account=switch_account,
-            validate=session_is_accepted,
+            validate=lambda s: token_is_accepted(s.access_token),
             progress=lambda message: out.progress(message, quiet=obj["quiet"]),
         )
         session = result.session
