@@ -146,21 +146,6 @@ def test_polls_until_complete(runner, fake, tmp_path):
     assert fake.count("GET", OP_A) == 3
 
 
-def test_ab_variant_clip_is_collected(runner, fake, tmp_path):
-    fake.op_clips["op-b2"] = "clipb2000-b"
-    fake.streams = [
-        sse(
-            ("conversation_id", {"id": "conv-1"}),
-            song_return(1, OP_A, CLIP_A, operation_id_b="op-b2", clip_id_b="clipb2000-b"),
-            ("complete", {}),
-            ("final", {}),
-        )
-    ]
-    summary = runner.start(request(tmp_path))
-    assert [(t["variant"], t["clip_id"]) for t in summary["takes"]] == [("a", CLIP_A), ("b", "clipb2000-b")]
-    assert len(summary["files"]) == 2
-
-
 def test_download_limit_lists_every_billed_take(runner, fake, tmp_path):
     summary = runner.start(request(tmp_path, download_limit=1))
     assert summary["status"] == "ok"
@@ -748,7 +733,7 @@ def test_status_of_variant_b_reporting_clip_a_keeps_clip_b(runner, fake, tmp_pat
         )
     ]
     summary = runner.start(request(tmp_path))
-    assert [t["clip_id"] for t in summary["takes"]] == [CLIP_A, "clipb2000-b"]
+    assert [(t["variant"], t["clip_id"]) for t in summary["takes"]] == [("a", CLIP_A), ("b", "clipb2000-b")]
     assert len(set(summary["files"])) == 2
     assert fake.count("GET", "/download/audio/clipb2000-b") == 1
 
