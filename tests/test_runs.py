@@ -166,6 +166,7 @@ def test_download_limit_lists_every_billed_take(runner, fake, tmp_path):
     assert summary["status"] == "ok"
     assert [t["download"] for t in summary["takes"]] == ["ok", "skipped"]
     assert len(summary["files"]) == 1 and len(summary["takes"]) == 2
+    assert fake.count("GET", f"/download/audio/{CLIP_B}") == 0
 
 
 def test_no_download(runner, fake, tmp_path):
@@ -793,12 +794,6 @@ def test_a_403_met_by_a_worker_stops_the_run(runner, fake, tmp_path):
     assert info.value.charged in ("yes", "maybe")
     assert fake.count("GET", f"/download/audio/{CLIP_A}") == 1  # never retried
     assert fake.submits == 1
-
-
-def test_early_download_respects_the_download_limit(runner, fake, tmp_path):
-    summary = runner.start(request(tmp_path, download_limit=1))
-    assert fake.count("GET", f"/download/audio/{CLIP_B}") == 0
-    assert [t["download"] for t in summary["takes"]] == ["ok", "skipped"]
 
 
 def test_interrupt_does_not_wait_for_a_stuck_download(runner, fake, runs, tmp_path, monkeypatch):
