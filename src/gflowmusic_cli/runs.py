@@ -765,10 +765,6 @@ class Runner:
                 if self._fatal is None:
                     self._fatal = exc
             self._cancel.set()
-        except (GFlowMusicError, DownloadCancelled, OSError):
-            pass
-        except BaseException:  # a worker must never take the process down
-            pass
 
     @staticmethod
     def _wants_early_download(record: dict[str, Any], take: dict[str, Any]) -> bool:

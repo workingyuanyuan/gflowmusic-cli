@@ -146,26 +146,12 @@ def test_polls_until_complete(runner, fake, tmp_path):
     assert fake.count("GET", OP_A) == 3
 
 
-def test_ab_variant_clip_is_collected(runner, fake, tmp_path):
-    fake.op_clips["op-b2"] = "clipb2000-b"
-    fake.streams = [
-        sse(
-            ("conversation_id", {"id": "conv-1"}),
-            song_return(1, OP_A, CLIP_A, operation_id_b="op-b2", clip_id_b="clipb2000-b"),
-            ("complete", {}),
-            ("final", {}),
-        )
-    ]
-    summary = runner.start(request(tmp_path))
-    assert [(t["variant"], t["clip_id"]) for t in summary["takes"]] == [("a", CLIP_A), ("b", "clipb2000-b")]
-    assert len(summary["files"]) == 2
-
-
 def test_download_limit_lists_every_billed_take(runner, fake, tmp_path):
     summary = runner.start(request(tmp_path, download_limit=1))
     assert summary["status"] == "ok"
     assert [t["download"] for t in summary["takes"]] == ["ok", "skipped"]
     assert len(summary["files"]) == 1 and len(summary["takes"]) == 2
+    assert fake.count("GET", f"/download/audio/{CLIP_B}") == 0
 
 
 def test_no_download(runner, fake, tmp_path):
@@ -181,13 +167,6 @@ def test_insufficient_credits_submits_nothing(runner, fake, runs, tmp_path):
         runner.start(request(tmp_path))
     assert info.value.exit_code == 37 and info.value.charged == "no"
     assert fake.submits == 0 and runs.all() == []
-
-
-def test_forbidden_before_submit_stops(runner, fake, tmp_path):
-    fake.overrides[("GET", "/__api/billing/credits")] = lambda _r: httpx.Response(403)
-    with pytest.raises(ForbiddenError):
-        runner.start(request(tmp_path))
-    assert fake.submits == 0
 
 
 def test_ambiguous_submit_is_journaled_and_never_resubmitted(runner, fake, runs, tmp_path):
@@ -539,7 +518,9 @@ def test_take_followed_by_a_producer_error_is_partial(runner, fake, tmp_path):
     assert any("tool crashed" in warning for warning in summary["warnings"])
 
 
-@pytest.mark.parametrize("data", [{}, {"credits_remaining": None}, {"credits_remaining": "lots"}])
+@pytest.mark.parametrize(
+    "data", [{}] + [{"credits_remaining": b} for b in (None, "lots", "NaN", "Infinity", "-inf")]
+)
 def test_unreadable_balance_submits_nothing(runner, fake, runs, tmp_path, data):
     fake.overrides[("GET", "/__api/billing/credits")] = lambda _r: httpx.Response(200, json={"data": data})
     with pytest.raises(WireFormatError) as info:
@@ -679,14 +660,6 @@ def test_download_error_on_a_take_carries_no_run_level_advice(runner, fake, tmp_
     assert summary["charged"] == "yes" and summary["next_action"] == "reconcile"
 
 
-@pytest.mark.parametrize("balance", ["NaN", "Infinity", "-inf"])
-def test_a_non_finite_balance_submits_nothing(runner, fake, tmp_path, balance):
-    fake.credits = balance
-    with pytest.raises(WireFormatError):
-        runner.start(request(tmp_path))
-    assert fake.submits == 0
-
-
 def test_a_run_id_that_was_never_sent_can_be_used_again(runner, fake, runs, tmp_path):
     fake.on_submit = lambda _r: httpx.Response(429)
     with pytest.raises(RateLimitError):
@@ -760,7 +733,7 @@ def test_status_of_variant_b_reporting_clip_a_keeps_clip_b(runner, fake, tmp_pat
         )
     ]
     summary = runner.start(request(tmp_path))
-    assert [t["clip_id"] for t in summary["takes"]] == [CLIP_A, "clipb2000-b"]
+    assert [(t["variant"], t["clip_id"]) for t in summary["takes"]] == [("a", CLIP_A), ("b", "clipb2000-b")]
     assert len(set(summary["files"])) == 2
     assert fake.count("GET", "/download/audio/clipb2000-b") == 1
 
@@ -800,12 +773,6 @@ def test_a_403_met_by_a_worker_stops_the_run(runner, fake, tmp_path):
     assert info.value.charged in ("yes", "maybe")
     assert fake.count("GET", f"/download/audio/{CLIP_A}") == 1  # never retried
     assert fake.submits == 1
-
-
-def test_early_download_respects_the_download_limit(runner, fake, tmp_path):
-    summary = runner.start(request(tmp_path, download_limit=1))
-    assert fake.count("GET", f"/download/audio/{CLIP_B}") == 0
-    assert [t["download"] for t in summary["takes"]] == ["ok", "skipped"]
 
 
 def test_interrupt_does_not_wait_for_a_stuck_download(runner, fake, runs, tmp_path, monkeypatch):

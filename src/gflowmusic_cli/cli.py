@@ -17,7 +17,7 @@ import click
 
 from gflowmusic_cli import __version__
 from gflowmusic_cli import output as out
-from gflowmusic_cli.auth import Session, SessionStore
+from gflowmusic_cli.auth import SessionStore
 from gflowmusic_cli.client import AUDIO_FORMATS, DEFAULT_MODEL, FlowMusicClient, token_is_accepted
 from gflowmusic_cli.errors import AuthMissingError, ConfigurationError, TransportTimeoutError
 from gflowmusic_cli.runs import (
@@ -48,17 +48,8 @@ def make_client() -> FlowMusicClient:
     return FlowMusicClient(make_store())
 
 
-def session_is_accepted(session: Session) -> bool:
-    """Whether Flow Music accepts the session's access token right now (a free read)."""
-    return token_is_accepted(session.access_token)
-
-
-def make_runs() -> RunStore:
-    return RunStore()
-
-
 def make_runner(quiet: bool) -> Runner:
-    return Runner(make_client(), make_runs(), progress=lambda message: out.progress(message, quiet=quiet))
+    return Runner(make_client(), RunStore(), progress=lambda message: out.progress(message, quiet=quiet))
 
 
 # -- shared options ------------------------------------------------------------------------
@@ -275,7 +266,7 @@ def auth_bootstrap(
             profile=profile,
             cdp_port=cdp_port,
             switch_account=switch_account,
-            validate=session_is_accepted,
+            validate=lambda s: token_is_accepted(s.access_token),
             progress=lambda message: out.progress(message, quiet=obj["quiet"]),
         )
         session = result.session
@@ -393,7 +384,7 @@ def follow(
     Use it to answer the Producer's question or to ask for a variation ("make an
     instrumental version of the first take").
     """
-    current = clip_id or make_runs().latest_clip_for_conversation(conversation_id)
+    current = clip_id or RunStore().latest_clip_for_conversation(conversation_id)
     request = _build_request(
         kind="follow", prompt=message, conversation_id=conversation_id, current_clip_id=current, **options
     )
@@ -424,7 +415,7 @@ def resume(
             raise click.UsageError("--job-id needs a RUN_ID.")
 
         def listing() -> dict[str, Any]:
-            return {"schema": 1, "status": "ok", "runs": [run_brief(r) for r in make_runs().unfinished()]}
+            return {"schema": 1, "status": "ok", "runs": [run_brief(r) for r in RunStore().unfinished()]}
 
         out.run_command(
             output_format,

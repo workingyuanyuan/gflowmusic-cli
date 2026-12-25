@@ -50,11 +50,11 @@ class Session:
     user_id: str | None = None
     email: str | None = None
 
-    def seconds_left(self, now: float | None = None) -> int:
-        return int(self.expires_at - (time.time() if now is None else now))
+    def seconds_left(self) -> int:
+        return int(self.expires_at - time.time())
 
-    def is_fresh(self, now: float | None = None) -> bool:
-        return self.seconds_left(now) > REFRESH_MARGIN
+    def is_fresh(self) -> bool:
+        return self.seconds_left() > REFRESH_MARGIN
 
 
 def _b64url_json(text: str) -> Any:
@@ -62,7 +62,7 @@ def _b64url_json(text: str) -> Any:
     return json.loads(base64.urlsafe_b64decode(padded))
 
 
-def session_from_payload(payload: dict[str, Any], *, now: float | None = None) -> Session:
+def session_from_payload(payload: dict[str, Any]) -> Session:
     """Build a :class:`Session` from a Supabase token response or decoded browser cookie.
 
     Only the fields the CLI needs are kept: Google's ``provider_token`` and
@@ -78,8 +78,7 @@ def session_from_payload(payload: dict[str, Any], *, now: float | None = None) -
     expires_at = payload.get("expires_at")
     if not isinstance(expires_at, int | float):
         expires_in = payload.get("expires_in")
-        base = time.time() if now is None else now
-        expires_at = base + (expires_in if isinstance(expires_in, int | float) else 0)
+        expires_at = time.time() + (expires_in if isinstance(expires_in, int | float) else 0)
     user = payload.get("user") if isinstance(payload.get("user"), dict) else {}
     return Session(
         access_token=access,
