@@ -533,7 +533,9 @@ def test_take_followed_by_a_producer_error_is_partial(runner, fake, tmp_path):
     assert any("tool crashed" in warning for warning in summary["warnings"])
 
 
-@pytest.mark.parametrize("data", [{}, {"credits_remaining": None}, {"credits_remaining": "lots"}])
+@pytest.mark.parametrize(
+    "data", [{}] + [{"credits_remaining": b} for b in (None, "lots", "NaN", "Infinity", "-inf")]
+)
 def test_unreadable_balance_submits_nothing(runner, fake, runs, tmp_path, data):
     fake.overrides[("GET", "/__api/billing/credits")] = lambda _r: httpx.Response(200, json={"data": data})
     with pytest.raises(WireFormatError) as info:
@@ -671,14 +673,6 @@ def test_download_error_on_a_take_carries_no_run_level_advice(runner, fake, tmp_
     summary = runner.start(request(tmp_path))
     assert set(summary["takes"][1]["download_error"]) == {"title", "detail", "status", "exit_code"}
     assert summary["charged"] == "yes" and summary["next_action"] == "reconcile"
-
-
-@pytest.mark.parametrize("balance", ["NaN", "Infinity", "-inf"])
-def test_a_non_finite_balance_submits_nothing(runner, fake, tmp_path, balance):
-    fake.credits = balance
-    with pytest.raises(WireFormatError):
-        runner.start(request(tmp_path))
-    assert fake.submits == 0
 
 
 def test_a_run_id_that_was_never_sent_can_be_used_again(runner, fake, runs, tmp_path):
