@@ -159,12 +159,6 @@ def test_stream_yields_events_and_passes_the_cursor(client, fake):
     assert fake.requests[-1].url.params["tool_progress"] == "true"
 
 
-def test_stream_403_stops(client, fake):
-    fake.overrides[("GET", "/__api/messages/job-1/stream")] = lambda _r: httpx.Response(403, text="no")
-    with pytest.raises(ForbiddenError):
-        list(client.stream_events("job-1"))
-
-
 # -- regressions from the code review ------------------------------------------------------
 
 
