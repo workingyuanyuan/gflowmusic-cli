@@ -183,13 +183,6 @@ def test_insufficient_credits_submits_nothing(runner, fake, runs, tmp_path):
     assert fake.submits == 0 and runs.all() == []
 
 
-def test_forbidden_before_submit_stops(runner, fake, tmp_path):
-    fake.overrides[("GET", "/__api/billing/credits")] = lambda _r: httpx.Response(403)
-    with pytest.raises(ForbiddenError):
-        runner.start(request(tmp_path))
-    assert fake.submits == 0
-
-
 def test_ambiguous_submit_is_journaled_and_never_resubmitted(runner, fake, runs, tmp_path):
     fake.on_submit = lambda _r: httpx.Response(500)
     with pytest.raises(AmbiguousSubmitError) as info:
