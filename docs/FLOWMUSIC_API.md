@@ -14,7 +14,7 @@ add no batch loops or account rotation.
 - Supabase project URL: `https://sb.flowmusic.app`. The project ref is `ednjccqcmbxeaxbidinr`.
 - The **anon key** is public. It is a JWT with `role: anon`, embedded in the site bundle
   `https://www.flowmusic.app/_next/static/chunks/pages/_app-<hash>.js`; find it as a quoted `eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...` string whose payload has
-  `"role":"anon"`. Scrape it at runtime from the bundle; `probe_refresh.py` shows how. The bundle hash changes, so get the
+  `"role":"anon"`. Scrape it at runtime from the bundle; `src/gflowmusic_cli/auth.py` does this. The bundle hash changes, so get the
   `_app-*.js` path from the homepage HTML. Caching it in config is fine.
 - The **browser session** is stored in the non-httpOnly cookies `sb-sb-auth-token.0` and `sb-sb-auth-token.1` on `www.flowmusic.app`.
   To decode it, concatenate the chunks in order, strip the `base64-` prefix, base64url-decode, and parse the JSON. The fields are
@@ -31,7 +31,7 @@ add no batch loops or account rotation.
   - If refresh fails with 400/401, re-bootstrap from the browser cookie.
   - Never call `/auth/v1/logout`.
 - **Bootstrapping the cookie.** Start Chrome with the debug port using `agent-chrome 1 serve https://www.flowmusic.app/`, which opens CDP on `127.0.0.1:9331`.
-  Then connect with Playwright `connect_over_cdp` and read `context.cookies('https://www.flowmusic.app')`. See `reference/probe_getsess.py`.
+  Then connect with Playwright `connect_over_cdp` and read `context.cookies('https://www.flowmusic.app')`. `src/gflowmusic_cli/bootstrap.py` reads the same cookies over plain CDP, without Playwright.
   Alternatively, decrypt Chrome's `Cookies` sqlite, but that is harder on Linux because of keyring/v11 encryption. The CDP route is simpler.
   - Before launching, check `pgrep -f '[a]gent-browser/g1'`. Another session may own g1; if so, don't kill it.
   - Stop only what you launched: `pkill -f '^/opt/google/chrome/chrome --user-data-dir=.*agent-browser/g1'`.
@@ -199,12 +199,9 @@ gflowmusic credits
 
 ## 6. Reference files (`docs/reference/`)
 
-- `probe_direct.py`: a working end-to-end probe. `read` mode gets credits, a clip and an mp3; `gen` mode runs prompt → SSE → status → mp3.
-- `probe_refresh.py`: scrapes the anon key from the bundle and does a Supabase refresh (rotation).
-- `probe_getsess.py`: reads the `sb-sb-auth-token.*` cookie from g1 Chrome over CDP into a 0600 file.
+Working calls are in `src/gflowmusic_cli/`: `client.py` for prompt, stream, status and mp3, `auth.py` for the refresh, `bootstrap.py` for the cookie.
+
 - `cdp_recorder.py`: records `/__api` traffic over CDP, including request bodies and full SSE bodies, with secrets masked. Use it to capture
-  stems, video or the lyrics editor. Run the scripts with the Python that has Playwright:
+  stems, video or the lyrics editor. Run it with the Python that has Playwright:
   `~/.local/share/uv/tools/gflow-cli/bin/python -I <script>`, or add `playwright` to the new project.
 - `sse-sample.txt`: one real stream (two takes with lyrics), with lyrics truncated.
-
-The probe scripts use paths from a temp scratchpad as arguments. Adapt them; don't import them as-is.
