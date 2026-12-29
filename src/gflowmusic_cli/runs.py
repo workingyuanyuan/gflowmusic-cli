@@ -724,11 +724,19 @@ class Runner:
 
     # -- parallel takes ------------------------------------------------------------------
 
+    def _abort_downloads(self) -> None:
+        abort = getattr(self._client, "abort_downloads", None)
+        if abort is not None:
+            abort()
+
     def _stop_workers(self) -> None:
         """Abandon running downloads; give them a moment to clean up, then leave them."""
-        if any(not f.done() for f in self._workers):
+        workers = [f for f in self._workers if not f.done()]
+        self._workers = []
+        if workers:
             self._cancel.set()
-            wait(self._workers, timeout=STOP_GRACE)
+            self._abort_downloads()
+            wait(workers, timeout=STOP_GRACE)
 
     def _launch(self, record: dict[str, Any]) -> None:
         """Start the early worker of every take that has none yet."""
@@ -771,6 +779,7 @@ class Runner:
                 if self._fatal is None:
                     self._fatal = exc
             self._cancel.set()
+            self._abort_downloads()
 
     @staticmethod
     def _wants_early_download(record: dict[str, Any], take: dict[str, Any]) -> bool:
@@ -1094,6 +1103,8 @@ class Runner:
         try:
             size = self._client.download(take["clip_id"], audio_format, destination, cancel=self._cancel)
         except FATAL_ERRORS:
+            self._cancel.set()
+            self._abort_downloads()
             raise
         except DownloadCancelled:
             return  # the run is being abandoned; the take keeps its last journaled state

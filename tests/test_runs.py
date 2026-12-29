@@ -1,11 +1,15 @@
+import contextlib
+import socketserver
 import stat
 import threading
+import time
 from pathlib import Path
 
 import httpx
 import pytest
 from conftest import CLIP_A, CLIP_B, CONVERSATION, OP_A, OP_B, part, song_return, sse
 
+from gflowmusic_cli.client import FlowMusicClient
 from gflowmusic_cli.errors import (
     AmbiguousSubmitError,
     ConfigurationError,
@@ -824,3 +828,185 @@ def test_lyria4_tool_names_are_collected(runner, fake, tmp_path):
     assert summary["status"] == "ok"
     assert [t["clip_id"] for t in summary["takes"]] == [CLIP_A]
     assert len(summary["files"]) == 1
+
+
+_REAL_HTTP_HANDLE_REQUEST = httpx.HTTPTransport.handle_request
+
+
+class _HybridDownloadTransport(httpx.HTTPTransport):
+    """Routes /download/audio/ to a real local 127.0.0.1 server and everything else to FakeFlowMusic."""
+
+    def __init__(self, fake_transport: httpx.MockTransport, port: int) -> None:
+        super().__init__()
+        self._fake_transport = fake_transport
+        self._port = port
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/__api/download/audio/"):
+            local_url = request.url.copy_with(scheme="http", host="127.0.0.1", port=self._port)
+            local_req = httpx.Request(
+                method=request.method,
+                url=local_url,
+                headers=request.headers,
+                stream=request.stream,
+                extensions=request.extensions,
+            )
+            return _REAL_HTTP_HANDLE_REQUEST(self, local_req)
+        return self._fake_transport.handle_request(request)
+
+
+class _StallingDownloadServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+@contextlib.contextmanager
+def _stalling_download_server(stall_mode: str):
+    stalled = threading.Event()
+    release = threading.Event()
+    hits: list[str] = []
+    hits_lock = threading.Lock()
+
+    class Handler(socketserver.StreamRequestHandler):
+        def handle(self) -> None:
+            line = self.rfile.readline()
+            if not line:
+                return
+            path = line.decode("latin1").split()[1]
+            while True:
+                hdr = self.rfile.readline()
+                if not hdr or hdr in (b"\r\n", b"\n"):
+                    break
+            with hits_lock:
+                hits.append(path)
+            if stall_mode == "body":
+                self.wfile.write(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: audio/mpeg\r\n"
+                    b"Content-Length: 1000000\r\n\r\n" + b"X" * 16384
+                )
+                self.wfile.flush()
+            stalled.set()
+            release.wait(10)
+
+    server = _StallingDownloadServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    try:
+        yield port, stalled, hits
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("stall_mode", ["body", "headers"])
+def test_interrupt_aborts_stalled_http_download_without_waiting_for_stop_grace(
+    fake, store, runs, tmp_path, monkeypatch, stall_mode
+):
+    import gflowmusic_cli.runs as runs_module
+
+    fake.streams = [
+        sse(
+            ("conversation_id", {"id": CONVERSATION}),
+            song_return(1, OP_A, CLIP_A),
+            ("complete", {}),
+            ("final", {}),
+        )
+    ]
+    out_dir = tmp_path / "out"
+    real_wait = runs_module.wait
+    interrupt_at: list[float] = []
+
+    with _stalling_download_server(stall_mode) as (port, stalled, hits):
+
+        def ctrl_c_once_stalled(futures, timeout=None):
+            if timeout is None:
+                assert stalled.wait(5.0)
+                if stall_mode == "body":
+                    deadline = time.monotonic() + 2.0
+                    while not list(out_dir.glob("*.part")) and time.monotonic() < deadline:
+                        time.sleep(0.005)
+                else:
+                    time.sleep(0.02)
+                interrupt_at.append(time.monotonic())
+                raise KeyboardInterrupt
+            return real_wait(futures, timeout)
+
+        monkeypatch.setattr(runs_module, "wait", ctrl_c_once_stalled)
+        transport = _HybridDownloadTransport(fake.transport, port)
+        with FlowMusicClient(store, transport=transport, sleep=lambda _s: None) as real_client:
+            local_runner = Runner(real_client, runs, sleep=lambda _s: None)
+            with pytest.raises(InterruptedRunError) as info:
+                local_runner.start(request(tmp_path, out_dir=str(out_dir)))
+            elapsed = time.monotonic() - interrupt_at[0]
+
+        assert elapsed < 0.5  # STOP_GRACE is still the real 3.0s
+        assert info.value.charged == "yes"
+        assert runs.load(info.value.run_id)["state"] == "streamed"
+        assert list(out_dir.glob("*.part")) == [] if out_dir.exists() else True
+        assert list(out_dir.glob("*.mp3")) == [] if out_dir.exists() else True
+        assert len(hits) == 1  # aborted cleanly without retrying
+
+
+def test_stop_workers_waits_at_most_once_on_stuck_worker(runner, fake, runs, tmp_path, monkeypatch):
+    import gflowmusic_cli.runs as runs_module
+
+    released = threading.Event()
+
+    def stuck(_request):
+        released.wait(10)
+        return httpx.Response(200, content=b"ID3", headers={"content-type": "audio/mpeg"})
+
+    fake.overrides[("GET", f"/__api/download/audio/{CLIP_A}")] = stuck
+    real_wait = runs_module.wait
+    grace_waits: list[float] = []
+
+    def spy_wait(futures, timeout=None):
+        if timeout is None:
+            raise KeyboardInterrupt
+        grace_waits.append(timeout)
+        return real_wait(futures, timeout)
+
+    monkeypatch.setattr(runs_module, "wait", spy_wait)
+    monkeypatch.setattr(runs_module, "STOP_GRACE", 0.2)
+    try:
+        with pytest.raises(InterruptedRunError):
+            runner.start(request(tmp_path))
+        assert grace_waits == [0.2]
+    finally:
+        released.set()
+
+
+def test_fatal_403_on_one_take_aborts_stalled_sibling_download(fake, store, runs, tmp_path):
+    out_dir = tmp_path / "out"
+    with _stalling_download_server("body") as (port, stalled, hits):
+        # Take B hits 403 once Take A is confirmed stalled on the local HTTP server.
+        def forbidden_after_stall(_request):
+            assert stalled.wait(5.0)
+            deadline = time.monotonic() + 2.0
+            while not list(out_dir.glob("*.part")) and time.monotonic() < deadline:
+                time.sleep(0.005)
+            return httpx.Response(403, text="forbidden")
+
+        fake.overrides[("GET", f"/__api/download/audio/{CLIP_B}")] = forbidden_after_stall
+
+        class _SelectiveHybrid(_HybridDownloadTransport):
+            def handle_request(self, request: httpx.Request) -> httpx.Response:
+                if request.url.path == f"/__api/download/audio/{CLIP_A}":
+                    return super().handle_request(request)
+                return self._fake_transport.handle_request(request)
+
+        transport = _SelectiveHybrid(fake.transport, port)
+        with FlowMusicClient(store, transport=transport, sleep=lambda _s: None) as real_client:
+            local_runner = Runner(real_client, runs, sleep=lambda _s: None)
+            began = time.monotonic()
+            with pytest.raises(ForbiddenError) as info:
+                local_runner.start(request(tmp_path, out_dir=str(out_dir)))
+            elapsed = time.monotonic() - began
+
+        assert elapsed < 1.0  # STOP_GRACE is 3.0s and socket read timeout is 120s
+        assert info.value.charged in ("yes", "maybe")
+        assert list(out_dir.glob("*.part")) == [] if out_dir.exists() else True
+        assert len(hits) == 1
