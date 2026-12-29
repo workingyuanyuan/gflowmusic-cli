@@ -11,27 +11,18 @@ import os
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import click
 
-from gflowmusic_cli import __version__
+from gflowmusic_cli import AUDIO_FORMATS, DEFAULT_MODEL, POLL_INTERVAL, __version__
 from gflowmusic_cli import output as out
-from gflowmusic_cli.auth import SessionStore
-from gflowmusic_cli.client import AUDIO_FORMATS, DEFAULT_MODEL, FlowMusicClient, token_is_accepted
 from gflowmusic_cli.errors import AuthMissingError, ConfigurationError, TransportTimeoutError
-from gflowmusic_cli.runs import (
-    POLL_INTERVAL,
-    Runner,
-    RunRequest,
-    RunStore,
-    clip_fields,
-    clip_filename,
-    now_iso,
-    run_brief,
-    spawn,
-)
-from gflowmusic_cli.states import operation_outcome
+
+if TYPE_CHECKING:
+    from gflowmusic_cli.auth import SessionStore
+    from gflowmusic_cli.client import FlowMusicClient
+    from gflowmusic_cli.runs import Runner, RunRequest
 
 INSTRUMENTAL_SUFFIX = "Instrumental only: no vocals, no lyrics."
 LYRICS_PREFIX = "Use exactly these lyrics, word for word, and do not rewrite them:"
@@ -41,14 +32,20 @@ LYRICS_PREFIX = "Use exactly these lyrics, word for word, and do not rewrite the
 
 
 def make_store() -> SessionStore:
+    from gflowmusic_cli.auth import SessionStore
+
     return SessionStore()
 
 
 def make_client() -> FlowMusicClient:
+    from gflowmusic_cli.client import FlowMusicClient
+
     return FlowMusicClient(make_store())
 
 
 def make_runner(quiet: bool) -> Runner:
+    from gflowmusic_cli.runs import Runner, RunStore
+
     return Runner(make_client(), RunStore(), progress=lambda message: out.progress(message, quiet=quiet))
 
 
@@ -162,6 +159,8 @@ def _build_request(
         raise click.UsageError(f"--lyrics-file could not be read as UTF-8 text: {exc}") from exc
     if lyrics is not None and not lyrics.strip():
         raise click.UsageError("--lyrics-file is empty.")
+    from gflowmusic_cli.runs import RunRequest
+
     return RunRequest(
         kind=kind,
         prompt=compose_prompt(prompt, instrumental=instrumental, lyrics=lyrics),
@@ -259,6 +258,7 @@ def auth_bootstrap(
 
     def action() -> dict[str, Any]:
         from gflowmusic_cli.bootstrap import bootstrap
+        from gflowmusic_cli.client import token_is_accepted
 
         store = make_store()
         result = bootstrap(
@@ -305,6 +305,8 @@ def auth_status(offline: bool, output_format: str) -> None:
             "verified": False,
         }
         if not offline:
+            from gflowmusic_cli.runs import now_iso
+
             with make_client() as client:
                 payload["credits"] = {**client.credits(), "fetched_at": now_iso()}
             payload["verified"] = True
@@ -384,6 +386,8 @@ def follow(
     Use it to answer the Producer's question or to ask for a variation ("make an
     instrumental version of the first take").
     """
+    from gflowmusic_cli.runs import RunStore
+
     current = clip_id or RunStore().latest_clip_for_conversation(conversation_id)
     request = _build_request(
         kind="follow", prompt=message, conversation_id=conversation_id, current_clip_id=current, **options
@@ -415,6 +419,8 @@ def resume(
             raise click.UsageError("--job-id needs a RUN_ID.")
 
         def listing() -> dict[str, Any]:
+            from gflowmusic_cli.runs import RunStore, run_brief
+
             return {"schema": 1, "status": "ok", "runs": [run_brief(r) for r in RunStore().unfinished()]}
 
         out.run_command(
@@ -444,6 +450,8 @@ def status(operation_id: str, wait: bool, timeout: float, output_format: str) ->
     """Show the state of one audio operation."""
 
     def action() -> dict[str, Any]:
+        from gflowmusic_cli.states import operation_outcome
+
         deadline = time.monotonic() + timeout
         with make_client() as client:
             while True:
@@ -468,6 +476,8 @@ def clip(clip_ids: tuple[str, ...], raw: bool, output_format: str) -> None:
     """Show metadata (title, duration, lyrics, URLs) for one or more clips."""
 
     def action() -> dict[str, Any]:
+        from gflowmusic_cli.runs import clip_fields
+
         with make_client() as client:
             found = client.clips(list(clip_ids))
         # The API answers an unknown id with `null`, not by leaving the key out.
@@ -503,6 +513,8 @@ def download(obj: dict[str, Any], clip_id: str, audio_format: str, out_dir: Path
     """Download one clip as mp3, m4a or wav. Costs nothing."""
 
     def action() -> dict[str, Any]:
+        from gflowmusic_cli.runs import clip_filename, spawn
+
         directory = out_dir.expanduser().resolve()
         # The title (for the file name) and the audio are fetched at the same time; the file
         # lands under a clip-only name and is renamed once the title is known.
@@ -547,6 +559,8 @@ def credits(subscription: bool, output_format: str) -> None:  # noqa: A001 - the
     """Show the credit balance. Deductions lag by about a minute."""
 
     def action() -> dict[str, Any]:
+        from gflowmusic_cli.runs import now_iso
+
         with make_client() as client:
             payload: dict[str, Any] = {"schema": 1, "status": "ok", **client.credits()}
             payload["fetched_at"] = now_iso()
