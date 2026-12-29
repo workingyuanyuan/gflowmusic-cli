@@ -3,6 +3,7 @@ import json
 import stat
 import threading
 import time
+from concurrent.futures import FIRST_EXCEPTION, Future
 from pathlib import Path
 
 import httpx
@@ -25,6 +26,7 @@ from gflowmusic_cli.errors import (
     WireFormatError,
 )
 from gflowmusic_cli.runs import POLL_INTERVAL, Runner, RunRequest, clip_filename, conversation_body
+from gflowmusic_cli.states import TakeDownload, TakeStatus
 
 _REAL_HTTP_HANDLE_REQUEST = httpx.HTTPTransport.handle_request
 
@@ -795,7 +797,7 @@ def test_interrupt_does_not_wait_for_a_stuck_download(runner, fake, runs, tmp_pa
     fake.overrides[("GET", f"/__api/download/audio/{CLIP_A}")] = stuck
     real_wait = runs_module.wait
 
-    def ctrl_c_while_waiting(futures, timeout=None):
+    def ctrl_c_while_waiting(futures, timeout=None, **kwargs):
         if timeout is None:
             raise KeyboardInterrupt
         return real_wait(futures, timeout)
@@ -811,6 +813,83 @@ def test_interrupt_does_not_wait_for_a_stuck_download(runner, fake, runs, tmp_pa
         assert runs.load(info.value.run_id)["state"] == "streamed"
     finally:
         released.set()
+
+
+def test_interrupt_waits_once_for_stuck_workers(runner, runs, tmp_path, monkeypatch):
+    import gflowmusic_cli.runs as runs_module
+
+    grace_waits = []
+
+    def stuck(*_args):
+        future = Future()
+        runner._workers.append(future)
+        return future
+
+    def ctrl_c_while_waiting(futures, timeout=None, **kwargs):
+        if timeout is None:
+            raise KeyboardInterrupt
+        assert runner._cancel.is_set()
+        assert futures and all(not future.done() for future in futures)
+        grace_waits.append(timeout)
+
+    monkeypatch.setattr(runner, "_spawn", stuck)
+    monkeypatch.setattr(runs_module, "wait", ctrl_c_while_waiting)
+    with pytest.raises(InterruptedRunError) as info:
+        runner.start(request(tmp_path))
+    assert grace_waits == [runs_module.STOP_GRACE]
+    assert info.value.charged == "yes"
+    assert runs.load(info.value.run_id)["state"] == "streamed"
+
+
+@pytest.mark.parametrize("early", [True, False])
+def test_fatal_take_wakes_wait_with_a_pending_sibling(runner, monkeypatch, early):
+    import gflowmusic_cli.runs as runs_module
+
+    pending = Future()
+    fatal = ForbiddenError("forbidden")
+    status = TakeStatus.PENDING if early else TakeStatus.COMPLETE
+    takes = [
+        {"clip_id": clip, "operation_id": op, "status": status, "download": TakeDownload.NONE}
+        for clip, op in [(CLIP_A, OP_A), (CLIP_B, OP_B)]
+    ]
+    record = {"takes": takes, "audio_format": "mp3", "out_dir": "."}
+
+    def forbidden(*_args, **_kwargs):
+        raise fatal
+
+    def spawn_take(function, record, take, cancel):
+        if take is takes[0]:
+            return pending
+        future = Future()
+        try:
+            result = function(record, take, cancel)
+        except ForbiddenError as exc:
+            future.set_exception(exc)
+        else:
+            future.set_result(result)
+        return future
+
+    real_wait = runs_module.wait
+
+    def check_wait(futures, *, timeout=None, return_when):
+        assert timeout is None
+        assert return_when == FIRST_EXCEPTION
+        assert len(futures) == 2 and pending in futures
+        return real_wait(futures, timeout=0, return_when=return_when)
+
+    monkeypatch.setattr(runner._client, "song_status", forbidden)
+    monkeypatch.setattr(runner._client, "download", forbidden)
+    monkeypatch.setattr(runner, "_spawn", spawn_take)
+    monkeypatch.setattr(runs_module, "wait", check_wait)
+    with pytest.raises(ForbiddenError) as info:
+        if early:
+            runner._launch(record)
+            runner._drain()
+        else:
+            runner._download(record)
+    assert info.value is fatal
+    assert runner._cancel.is_set()
+    assert not pending.done()
 
 
 def test_lyria4_tool_names_are_collected(runner, fake, tmp_path):
@@ -830,6 +909,22 @@ def test_lyria4_tool_names_are_collected(runner, fake, tmp_path):
     assert summary["status"] == "ok"
     assert [t["clip_id"] for t in summary["takes"]] == [CLIP_A]
     assert len(summary["files"]) == 1
+
+
+def test_cancelled_status_cannot_update_a_resumed_run(runner, monkeypatch):
+    cancelled = runner._cancel
+    take = {"status": TakeStatus.PENDING, "operation_id": OP_A, "clip_id": CLIP_A, "index": 1}
+
+    def late_status(_op):
+        cancelled.set()
+        runner._cancel = threading.Event()
+        return {"status": "complete", "clip_id": CLIP_A}
+
+    monkeypatch.setattr(runner._client, "song_status", late_status)
+    monkeypatch.setattr(runner, "_save", lambda record: pytest.fail("stale save"))
+    monkeypatch.setattr(runner, "_download_take", lambda *args: pytest.fail("stale download"))
+    runner._early_take({"takes": [take]}, take, cancelled)
+    assert take["status"] == TakeStatus.PENDING and not runner._cancel.is_set()
 
 
 def test_silent_sse_stream_respects_short_timeout(store, runs, tmp_path):
@@ -1037,3 +1132,35 @@ def test_poll_bookkeeping_does_not_hash_wire_ids(runner, fake, tmp_path):
     fake.streams = [sse(song_return(1, OP_A, CLIP_A), ("final", {})).replace(f'"{OP_A}"', '["id"]')]
     summary = runner.start(request(tmp_path, download=False))
     assert summary["charged"] == "yes" and fake.submits == 1
+
+
+def test_interrupt_keeps_status_received_during_grace(runner, fake, runs, tmp_path, monkeypatch):
+    import gflowmusic_cli.runs as runs_module
+
+    started = threading.Event()
+    cancel = runner._cancel
+    real_wait = runs_module.wait
+
+    def complete_during_cleanup(_request):
+        nonlocal cancel
+        cancel = runner._cancel
+        started.set()
+        assert cancel.wait(5)
+        return httpx.Response(200, json={"status": "complete", "clip_id": CLIP_A})
+
+    def interrupt(futures, timeout=None, **kwargs):
+        if timeout is None:
+            assert started.wait(5)
+            raise KeyboardInterrupt
+        return real_wait(futures, timeout=timeout, **kwargs)
+
+    fake.streams = [sse(song_return(1, OP_A, CLIP_A), ("final", {}))]
+    fake.overrides[("GET", f"/__api/audio-create-song-status/{OP_A}")] = complete_during_cleanup
+    with monkeypatch.context() as patch:
+        patch.setattr(runs_module, "wait", interrupt)
+        with pytest.raises(InterruptedRunError) as info:
+            runner.start(request(tmp_path))
+    assert runs.load(info.value.run_id)["takes"][0]["status"] == "complete"
+    assert fake.count("GET", CLIP_A) == 0
+    runner.resume(info.value.run_id)
+    assert fake.count("GET", OP_A) == fake.submits == 1

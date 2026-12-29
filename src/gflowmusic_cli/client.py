@@ -256,23 +256,31 @@ class FlowMusicClient:
     ) -> int:
         """Save one clip to *destination* and return its size in bytes.
 
-        Setting *cancel* (from another thread) stops the download at the next chunk with
+        Setting *cancel* stops the download at the next cancellation check with
         :class:`DownloadCancelled`; the partial file is removed.
         """
         if audio_format not in AUDIO_FORMATS:
             raise ConfigurationError(f"Unknown audio format {audio_format!r}.")
         what = f"download {clip_id}.{audio_format}"
+        if cancel is not None and cancel.is_set():
+            raise DownloadCancelled(what)
         destination.parent.mkdir(parents=True, exist_ok=True)
         # A name of its own per call, so two downloads of one clip cannot share a file.
         partial = destination.with_name(f".{destination.name}.{secrets.token_hex(4)}.part")
         for attempt in range(len(_RETRY_DELAYS) + 1):
+            if cancel is not None and cancel.is_set():
+                raise DownloadCancelled(what)
             last = attempt == len(_RETRY_DELAYS)
             try:
                 size = self._download_once(clip_id, audio_format, partial, what, cancel)
             except (NetworkError, TransportTimeoutError):
+                if cancel is not None and cancel.is_set():
+                    raise DownloadCancelled(what) from None
                 if last:
                     raise
             else:
+                if cancel is not None and cancel.is_set():
+                    raise DownloadCancelled(what)
                 os.replace(partial, destination)
                 return size
             finally:
@@ -296,6 +304,8 @@ class FlowMusicClient:
             ) as response:
                 if response.status_code != 200:
                     raise fail_streamed(response, what)
+                if cancel is not None and cancel.is_set():
+                    raise DownloadCancelled(what)
                 kind = response.headers.get("content-type", "").split(";")[0].strip().lower()
                 if kind.startswith("text/") or kind in ("application/json", "application/xml"):
                     raise WireFormatError(f"{what} returned {kind}, not audio.")

@@ -6,7 +6,7 @@ import httpx
 import pytest
 from conftest import ACCESS, CLIP_A, OP_A, jwt
 
-from gflowmusic_cli.client import _STREAM_READ_TIMEOUT, FlowMusicClient, token_is_accepted
+from gflowmusic_cli.client import _STREAM_READ_TIMEOUT, DownloadCancelled, FlowMusicClient, token_is_accepted
 from gflowmusic_cli.errors import (
     AmbiguousSubmitError,
     ConfigurationError,
@@ -18,8 +18,6 @@ from gflowmusic_cli.errors import (
     WireFormatError,
 )
 
-# Capture the real transport method before conftest's autouse fixture replaces it;
-# local-only tests wrap it with an explicit 127.0.0.1 host guard.
 _REAL_HTTP_HANDLE_REQUEST = httpx.HTTPTransport.handle_request
 
 
@@ -260,6 +258,31 @@ def test_each_download_writes_its_own_temporary_file(client, fake, tmp_path, mon
     client.download(CLIP_A, "mp3", tmp_path / "a.mp3")
     assert len(set(seen)) == 2
     assert [p.name for p in tmp_path.iterdir() if p.name != "home"] == ["a.mp3"]
+
+
+@pytest.mark.parametrize("error", [None, NetworkError, TransportTimeoutError])
+def test_cancelled_download_does_not_retry_or_replace(client, tmp_path, monkeypatch, error):
+    cancel = threading.Event()
+    destination = tmp_path / "song.mp3"
+    destination.write_bytes(b"existing")
+    attempts = []
+    delays = []
+
+    def download_once(_clip, _format, partial, _what, event):
+        attempts.append(partial)
+        partial.write_bytes(b"new audio")
+        event.set()
+        if error:
+            raise error("download failed")
+        return 9
+
+    monkeypatch.setattr(client, "_download_once", download_once)
+    monkeypatch.setattr(client, "_sleep", delays.append)
+    with pytest.raises(DownloadCancelled):
+        client.download(CLIP_A, "mp3", destination, cancel=cancel)
+    assert len(attempts) == 1 and delays == []
+    assert not attempts[0].exists()
+    assert destination.read_bytes() == b"existing"
 
 
 def test_malformed_clips_response_is_a_wire_error(client, fake):
