@@ -423,6 +423,7 @@ class Runner:
         self._cancel = threading.Event()
         self._fatal: GFlowMusicError | None = None
         self._tried_downloads: set[str] = set()
+        self._last_polled: dict[int, float] = {}
 
     def _spawn(self, function: Callable[..., Any], *args: Any) -> Future[Any]:
         future = spawn(function, *args)
@@ -677,6 +678,7 @@ class Runner:
         self._fatal = None
         self._early = {}
         self._tried_downloads = set()
+        self._last_polled = {}
         self._workers = []
         try:
             if record["state"] == RunState.SUBMITTED:
@@ -759,7 +761,14 @@ class Runner:
             if self._cancel.is_set():
                 return
             if take.get("operation_id"):
-                status = self._client.song_status(take["operation_id"])
+                op_id = take["operation_id"]
+                polled = self._last_polled
+                try:
+                    status = self._client.song_status(op_id)
+                finally:
+                    # A failed early check also counts towards the polling interval.
+                    with self._lock:
+                        polled[id(take)] = self._clock()
                 with self._lock:
                     if take["status"] == TakeStatus.PENDING:
                         self._apply_status(record, take, status)
@@ -816,10 +825,17 @@ class Runner:
     def _stream(self, record: dict[str, Any], deadline: float, *, resumed: bool) -> None:
         failures = 0
         while True:
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                raise TransportTimeoutError(
+                    "The Producer was still working when the time limit passed.", next_action="wait"
+                )
             finished = False
             try:
                 cursor = record.get("last_event_id") or "0"
-                for event in self._client.stream_events(record["job_id"], cursor):
+                for event in self._client.stream_events(
+                    record["job_id"], cursor, read_timeout=remaining
+                ):
                     with self._lock:
                         done = self._on_event(record, event)
                     self._launch(record)
@@ -831,13 +847,17 @@ class Runner:
                         raise TransportTimeoutError(
                             "The Producer was still working when the time limit passed.", next_action="wait"
                         )
-            except (NetworkError, TransportTimeoutError):
+            except (NetworkError, TransportTimeoutError) as exc:
                 self._save(record)
                 failures += 1
-                if failures > MAX_STREAM_RECONNECTS or self._clock() > deadline:
+                delay = 2.0 * failures
+                now = self._clock()
+                if failures > MAX_STREAM_RECONNECTS or now + delay >= deadline:
+                    if isinstance(exc, TransportTimeoutError) and now >= deadline:
+                        exc.next_action = "wait"
                     raise
                 self._progress(f"progress stream dropped; reconnecting ({failures}/{MAX_STREAM_RECONNECTS})")
-                self._sleep(2.0 * failures)
+                self._sleep(delay)
                 continue
             except ConfigurationError as exc:
                 if exc.status != 404 or not resumed:
@@ -848,9 +868,15 @@ class Runner:
             if finished or record.get("producer_complete"):
                 break
             failures += 1
-            if failures > MAX_STREAM_RECONNECTS or self._clock() > deadline:
+            delay = 2.0 * failures
+            if failures > MAX_STREAM_RECONNECTS or self._clock() + delay >= deadline:
+                # Distinguish a productive stream cut short by our budget from an empty EOF.
+                if failures <= MAX_STREAM_RECONNECTS and (record.get("last_event_id") or "0") != cursor:
+                    raise TransportTimeoutError(
+                        "Too little time remains to continue the Producer stream.", next_action="wait"
+                    )
                 raise NetworkError("The progress stream ended before the Producer finished.")
-            self._sleep(2.0 * failures)
+            self._sleep(delay)
 
         with self._lock:
             if record["takes"]:
@@ -990,18 +1016,36 @@ class Runner:
             if take["status"] == TakeStatus.PENDING and not take.get("operation_id"):
                 set_take_status(take, TakeStatus.UNKNOWN)  # no operation to ask about; the download decides
         pending = [t for t in record["takes"] if t["status"] == TakeStatus.PENDING]
+        # Keep journal order. A fatal reply must still stop the same later requests.
         while pending:
             for take in list(pending):
+                op_id = take["operation_id"]
+                last_ts = self._last_polled.pop(id(take), None)
+                if last_ts is not None:
+                    now = self._clock()
+                    wait_s = POLL_INTERVAL - (now - last_ts)
+                    if wait_s > 0:
+                        if now + wait_s > deadline:
+                            raise TransportTimeoutError(
+                                f"{len(pending)} take(s) were still generating when the time limit passed.",
+                                next_action="wait",
+                            )
+                        self._sleep(wait_s)
                 if self._clock() > deadline:
                     raise TransportTimeoutError(
                         f"{len(pending)} take(s) were still generating when the time limit passed.",
                         next_action="wait",
                     )
-                status = self._client.song_status(take["operation_id"])
+                status = self._client.song_status(op_id)
                 if not self._apply_status(record, take, status):
                     continue
                 pending.remove(take)
             if pending:
+                if self._clock() + POLL_INTERVAL > deadline:
+                    raise TransportTimeoutError(
+                        f"{len(pending)} take(s) were still generating when the time limit passed.",
+                        next_action="wait",
+                    )
                 self._sleep(POLL_INTERVAL)
 
     def _apply_status(self, record: dict[str, Any], take: dict[str, Any], status: dict[str, Any]) -> bool:

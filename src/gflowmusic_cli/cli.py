@@ -458,7 +458,7 @@ def status(operation_id: str, wait: bool, timeout: float, output_format: str) ->
                 operation = client.song_status(operation_id)
                 if operation_outcome(operation) is not None or not wait:
                     return {"schema": 1, "status": "ok", "operation": operation}
-                if time.monotonic() > deadline:
+                if time.monotonic() + POLL_INTERVAL > deadline:
                     state = str(operation.get("status") or "").lower() or "running"
                     raise TransportTimeoutError(
                         f"Operation {operation_id} was still {state}.", next_action="wait"

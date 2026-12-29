@@ -358,20 +358,41 @@ class FlowMusicClient:
 
     # -- progress stream -----------------------------------------------------------------
 
-    def stream_events(self, job_id: str, last_id: str = "0") -> Iterator[SSEEvent]:
+    def stream_events(
+        self, job_id: str, last_id: str = "0", *, read_timeout: float | None = None
+    ) -> Iterator[SSEEvent]:
         """Yield the job's server-sent events, starting after *last_id*."""
         what = f"stream {job_id}"
+        read = (
+            _STREAM_READ_TIMEOUT
+            if read_timeout is None
+            else min(_STREAM_READ_TIMEOUT, max(0.1, read_timeout))
+        )
+        timeout = httpx.Timeout(min(30.0, read), read=read)
+        deadline = None if read_timeout is None else time.monotonic() + read_timeout
+
+        def chunks(response: httpx.Response) -> Iterator[bytes]:
+            # A stream can keep the read timeout alive without ever completing a line.
+            for chunk in response.iter_bytes():
+                yield chunk
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TransportTimeoutError(f"{what} reached the time limit.", next_action="wait")
+
         try:
             with self._http.stream(
                 "GET",
                 f"/messages/{job_id}/stream",
                 params={"last_id": last_id, "tool_progress": "true"},
                 headers={**self._headers(self._store.access_token()), "accept": "text/event-stream"},
-                timeout=httpx.Timeout(30.0, read=_STREAM_READ_TIMEOUT),
+                timeout=timeout,
             ) as response:
                 if response.status_code != 200:
                     raise fail_streamed(response, what)
-                yield from decode_sse(response.iter_lines())
+                # Use HTTPX's incremental decoder for split UTF-8 and CRLF boundaries.
+                text = httpx.Response(
+                    200, content=chunks(response), default_encoding=response.encoding or "utf-8"
+                )
+                yield from decode_sse(text.iter_lines())
         except httpx.TimeoutException as exc:
             raise TransportTimeoutError(f"{what} went silent.") from exc
         except httpx.HTTPError as exc:
