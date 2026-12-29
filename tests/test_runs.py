@@ -1021,14 +1021,15 @@ def test_stream_failure_before_deadline_keeps_reconcile(client, fake, runs, tmp_
     assert fake.count("GET", "/stream") == fake.submits == 1
 
 
-def test_poll_checks_due_take_before_later_deadline(runner, fake, monkeypatch):
+def test_poll_does_not_skip_ahead_of_a_fatal_reply(runner, fake, monkeypatch):
     monkeypatch.setattr(runner, "_clock", lambda: 5.0)
     takes = [{"operation_id": op, "status": "pending"} for op in (OP_A, OP_B)]
-    runner._last_polled = {id(takes[0]): 5.0, id(takes[1]): 3.0}
+    runner._last_polled = {id(takes[0]): 3.0, id(takes[1]): 2.0}
+    fake.overrides[("GET", f"/__api/audio-create-song-status/{OP_A}")] = lambda req: httpx.Response(403)
     fake.op_status[OP_B] = [{"status": "running"}]
-    with pytest.raises(TransportTimeoutError):
+    with pytest.raises(ForbiddenError):
         runner._poll({"takes": takes}, deadline=6.0)
-    assert fake.count("GET", OP_B) == 1 and fake.count("GET", OP_A) == 0
+    assert fake.count("GET", OP_A) == 1 and fake.count("GET", OP_B) == 0
 
 
 def test_poll_bookkeeping_does_not_hash_wire_ids(runner, fake, tmp_path):

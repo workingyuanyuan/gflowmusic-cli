@@ -1014,8 +1014,7 @@ class Runner:
             if take["status"] == TakeStatus.PENDING and not take.get("operation_id"):
                 set_take_status(take, TakeStatus.UNKNOWN)  # no operation to ask about; the download decides
         pending = [t for t in record["takes"] if t["status"] == TakeStatus.PENDING]
-        # A later take may be due before an earlier one. Check ready takes first.
-        pending.sort(key=lambda t: self._last_polled.get(id(t), -math.inf))
+        # Keep journal order. A fatal reply must still stop the same later requests.
         while pending:
             for take in list(pending):
                 op_id = take["operation_id"]

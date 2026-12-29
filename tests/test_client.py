@@ -278,7 +278,9 @@ def test_token_is_accepted(fake):
         token_is_accepted("anything", transport=fake.transport)
 
 
-def test_stream_events_clamps_timeout_extension(client, fake):
+def test_stream_events_clamps_timeout_extension(client, fake, monkeypatch):
+    # Inspect timeout configuration independently of scheduling delays on a busy host.
+    monkeypatch.setattr(time, "monotonic", lambda: 0.0)
     list(client.stream_events("job-1"))
     assert fake.requests[-1].extensions["timeout"] == {
         "connect": 30.0,
