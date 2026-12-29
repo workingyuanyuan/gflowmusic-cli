@@ -24,9 +24,9 @@ from concurrent.futures import Future, wait
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from gflowmusic_cli.client import DownloadCancelled, FlowMusicClient
+from gflowmusic_cli import POLL_INTERVAL
 from gflowmusic_cli.errors import (
     AmbiguousSubmitError,
     AuthExpiredError,
@@ -46,7 +46,6 @@ from gflowmusic_cli.errors import (
     redact,
 )
 from gflowmusic_cli.paths import ensure_private_dir, read_json, state_dir, write_private_json
-from gflowmusic_cli.sse import SSEEvent
 from gflowmusic_cli.states import (
     NEVER_SENT,
     UNFINISHED_STATES,
@@ -61,8 +60,11 @@ from gflowmusic_cli.states import (
     set_take_status,
 )
 
+if TYPE_CHECKING:
+    from gflowmusic_cli.client import FlowMusicClient
+    from gflowmusic_cli.sse import SSEEvent
+
 SCHEMA = 1
-POLL_INTERVAL = 2.0
 #: After Ctrl-C or a fatal error, how long to let running downloads notice before leaving them.
 STOP_GRACE = 3.0
 #: Errors that end the run however many takes are left: the account or session is the problem.
@@ -1079,6 +1081,8 @@ class Runner:
 
     def _download_take(self, record: dict[str, Any], take: dict[str, Any]) -> None:
         """Download one take and record the outcome on it. Safe to run in a worker thread."""
+        from gflowmusic_cli.client import DownloadCancelled
+
         with self._lock:
             if take["clip_id"] in self._tried_downloads:
                 return
