@@ -1,13 +1,10 @@
-import contextlib
-import socketserver
 import threading
-import time
 
 import httpx
 import pytest
 from conftest import ACCESS, CLIP_A, OP_A, jwt
 
-from gflowmusic_cli.client import DownloadCancelled, FlowMusicClient, token_is_accepted
+from gflowmusic_cli.client import DownloadCancelled, token_is_accepted
 from gflowmusic_cli.errors import (
     AmbiguousSubmitError,
     ConfigurationError,
@@ -259,6 +256,31 @@ def test_each_download_writes_its_own_temporary_file(client, fake, tmp_path, mon
     assert [p.name for p in tmp_path.iterdir() if p.name != "home"] == ["a.mp3"]
 
 
+@pytest.mark.parametrize("error", [None, NetworkError, TransportTimeoutError])
+def test_cancelled_download_does_not_retry_or_replace(client, tmp_path, monkeypatch, error):
+    cancel = threading.Event()
+    destination = tmp_path / "song.mp3"
+    destination.write_bytes(b"existing")
+    attempts = []
+    delays = []
+
+    def download_once(_clip, _format, partial, _what, event):
+        attempts.append(partial)
+        partial.write_bytes(b"new audio")
+        event.set()
+        if error:
+            raise error("download failed")
+        return 9
+
+    monkeypatch.setattr(client, "_download_once", download_once)
+    monkeypatch.setattr(client, "_sleep", delays.append)
+    with pytest.raises(DownloadCancelled):
+        client.download(CLIP_A, "mp3", destination, cancel=cancel)
+    assert len(attempts) == 1 and delays == []
+    assert not attempts[0].exists()
+    assert destination.read_bytes() == b"existing"
+
+
 def test_malformed_clips_response_is_a_wire_error(client, fake):
     fake.overrides[("POST", "/__api/clips")] = lambda _r: httpx.Response(200, json={"detail": "nope"})
     with pytest.raises(WireFormatError):
@@ -273,203 +295,3 @@ def test_token_is_accepted(fake):
     fake.overrides[("GET", "/__api/billing/credits")] = stalled(403)
     with pytest.raises(ForbiddenError):
         token_is_accepted("anything", transport=fake.transport)
-
-
-_REAL_HTTP_HANDLE_REQUEST = httpx.HTTPTransport.handle_request
-
-
-class _LoopbackTransport(httpx.HTTPTransport):
-    """Real HTTPTransport restricted strictly to 127.0.0.1 for local socket tests."""
-
-    def handle_request(self, request: httpx.Request) -> httpx.Response:
-        assert request.url.host == "127.0.0.1", f"unexpected non-loopback host: {request.url.host}"
-        return _REAL_HTTP_HANDLE_REQUEST(self, request)
-
-
-class _StallingServer(socketserver.ThreadingTCPServer):
-    allow_reuse_address = True
-    daemon_threads = True
-
-
-@contextlib.contextmanager
-def _local_stalling_server(mode: str):
-    """Local 127.0.0.1 HTTP server that stalls downloads in various modes."""
-    stalled_event = threading.Event()
-    release_event = threading.Event()
-    hits: list[str] = []
-    hits_lock = threading.Lock()
-    state = {"mode": mode}
-
-    class Handler(socketserver.StreamRequestHandler):
-        def handle(self) -> None:
-            while True:
-                line = self.rfile.readline()
-                if not line:
-                    return
-                parts = line.decode("latin1").split()
-                if len(parts) < 2:
-                    return
-                path = parts[1]
-                while True:
-                    hdr = self.rfile.readline()
-                    if not hdr or hdr in (b"\r\n", b"\n"):
-                        break
-                with hits_lock:
-                    hits.append(path)
-                cur_mode = state["mode"]
-                if path.startswith("/__api/download/audio/ok-clip") or cur_mode == "ok":
-                    body = b"ID3-OK-AUDIO"
-                    self.wfile.write(
-                        b"HTTP/1.1 200 OK\r\n"
-                        b"Content-Type: audio/mpeg\r\n"
-                        b"Connection: keep-alive\r\n"
-                        b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
-                    )
-                    self.wfile.flush()
-                    continue
-                if cur_mode == "redirect" and not path.startswith("/redirected"):
-                    self.wfile.write(
-                        b"HTTP/1.1 302 Found\r\n"
-                        b"Location: /redirected\r\n"
-                        b"Content-Length: 0\r\n"
-                        b"Connection: keep-alive\r\n\r\n"
-                    )
-                    self.wfile.flush()
-                    continue
-                if cur_mode == "headers":
-                    stalled_event.set()
-                    release_event.wait(10)
-                    return
-                if cur_mode == "close-delimited":
-                    self.wfile.write(
-                        b"HTTP/1.1 200 OK\r\n"
-                        b"Content-Type: audio/mpeg\r\n"
-                        b"Connection: close\r\n\r\n" + b"X" * 16384
-                    )
-                    self.wfile.flush()
-                    stalled_event.set()
-                    release_event.wait(10)
-                    return
-                # default: "content-length" or "redirect" target
-                self.wfile.write(
-                    b"HTTP/1.1 200 OK\r\n"
-                    b"Content-Type: audio/mpeg\r\n"
-                    b"Content-Length: 1000000\r\n\r\n" + b"X" * 16384
-                )
-                self.wfile.flush()
-                stalled_event.set()
-                release_event.wait(10)
-                return
-
-    server = _StallingServer(("127.0.0.1", 0), Handler)
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
-    thread.start()
-    try:
-        yield port, stalled_event, hits, state
-    finally:
-        release_event.set()
-        server.shutdown()
-        server.server_close()
-
-
-def _loopback_client(store, port: int) -> FlowMusicClient:
-    client = FlowMusicClient(store, transport=_LoopbackTransport(), sleep=lambda _s: None)
-    client._http.base_url = httpx.URL(f"http://127.0.0.1:{port}/__api")
-    return client
-
-
-@pytest.mark.parametrize("mode", ["content-length", "close-delimited", "redirect"])
-def test_abort_downloads_wakes_stalled_body_and_removes_partial(store, tmp_path, mode):
-    out_dir = tmp_path / "out"
-    dest = out_dir / "song.mp3"
-    cancel = threading.Event()
-    outcome: dict[str, object] = {}
-
-    with (
-        _local_stalling_server(mode) as (port, stalled_event, hits, state),
-        _loopback_client(store, port) as local_client,
-    ):
-
-        def worker() -> None:
-            try:
-                outcome["size"] = local_client.download(CLIP_A, "mp3", dest, cancel=cancel)
-            except BaseException as exc:
-                outcome["exc"] = exc
-
-        t = threading.Thread(target=worker, daemon=True)
-        t.start()
-        assert stalled_event.wait(5.0)
-        # Wait briefly so the 16KB chunk is read and written to the .part file.
-        deadline = time.monotonic() + 2.0
-        while not list(out_dir.glob("*.part")) and time.monotonic() < deadline:
-            time.sleep(0.005)
-        assert list(out_dir.glob("*.part")), "expected .part file to be created while streaming"
-
-        t0 = time.monotonic()
-        cancel.set()
-        local_client.abort_downloads()
-        t.join(timeout=2.0)
-        elapsed = time.monotonic() - t0
-
-        assert not t.is_alive()
-        assert elapsed < 0.5
-        assert isinstance(outcome.get("exc"), DownloadCancelled)
-        assert not dest.exists()
-        assert list(out_dir.glob("*.part")) == []
-        expected_hits = 2 if mode == "redirect" else 1
-        assert len(hits) == expected_hits  # no retries
-
-        # The client remains usable for subsequent downloads after aborting.
-        state["mode"] = "ok"
-        after_dest = out_dir / "after.mp3"
-        size = local_client.download("ok-clip", "mp3", after_dest)
-        assert size == len(b"ID3-OK-AUDIO")
-        assert after_dest.read_bytes() == b"ID3-OK-AUDIO"
-
-
-@pytest.mark.parametrize("reuse_connection", [False, True])
-def test_abort_downloads_wakes_stalled_headers(store, tmp_path, reuse_connection):
-    out_dir = tmp_path / "out"
-    dest = out_dir / "song.mp3"
-    cancel = threading.Event()
-    outcome: dict[str, object] = {}
-
-    with (
-        _local_stalling_server("headers") as (port, stalled_event, hits, state),
-        _loopback_client(store, port) as local_client,
-    ):
-        if reuse_connection:
-            # Prime a keep-alive connection in the pool before stalling.
-            primed = out_dir / "primed.mp3"
-            assert local_client.download("ok-clip", "mp3", primed) == len(b"ID3-OK-AUDIO")
-            primed.unlink()
-        hits_before = len(hits)
-
-        def worker() -> None:
-            try:
-                outcome["size"] = local_client.download(CLIP_A, "mp3", dest, cancel=cancel)
-            except BaseException as exc:
-                outcome["exc"] = exc
-
-        t = threading.Thread(target=worker, daemon=True)
-        t.start()
-        assert stalled_event.wait(5.0)
-        time.sleep(0.02)
-
-        t0 = time.monotonic()
-        cancel.set()
-        local_client.abort_downloads()
-        t.join(timeout=2.0)
-        elapsed = time.monotonic() - t0
-
-        assert not t.is_alive()
-        assert elapsed < 0.5
-        assert isinstance(outcome.get("exc"), DownloadCancelled)
-        assert not dest.exists()
-        assert list(out_dir.glob("*.part")) == []
-        assert len(hits) - hits_before == 1  # no retries
-
-        state["mode"] = "ok"
-        after_dest = out_dir / "after.mp3"
-        assert local_client.download("ok-clip", "mp3", after_dest) == len(b"ID3-OK-AUDIO")

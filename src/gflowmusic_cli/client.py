@@ -14,7 +14,6 @@ from __future__ import annotations
 import contextlib
 import os
 import secrets
-import socket
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -49,43 +48,10 @@ _RETRY_STATUSES = frozenset({502, 503, 504})
 _RETRY_DELAYS = (1.0, 3.0)
 #: The Producer can stay silent for a while between a tool call and its result.
 _STREAM_READ_TIMEOUT = 180.0
-_DOWNLOAD_TOKEN_EXT = "_gflowmusic_download_token"
 
 
 class DownloadCancelled(Exception):
     """A download stopped because the run is being abandoned (Ctrl-C or a fatal error)."""
-
-
-class _ActiveDownload:
-    __slots__ = ("token", "cancel", "aborted", "stream")
-
-    def __init__(self, token: object, cancel: threading.Event | None) -> None:
-        self.token = token
-        self.cancel = cancel
-        self.aborted = False
-        self.stream: Any = None
-
-
-def _shutdown_stream(stream: Any) -> None:
-    """Shut down a network stream's socket so any thread blocked in recv() wakes immediately."""
-    sock = stream.get_extra_info("socket") if hasattr(stream, "get_extra_info") else None
-    if sock is None:
-        return
-    with contextlib.suppress(OSError, ValueError):
-        if isinstance(sock, socket.socket):
-            # Call the base socket shutdown directly so ssl.SSLSocket._sslobj is not mutated cross-thread.
-            socket.socket.shutdown(sock, socket.SHUT_RDWR)
-        else:
-            sock.shutdown(socket.SHUT_RDWR)
-
-
-def _extract_connection_stream(connection: Any) -> Any:
-    inner = getattr(connection, "_connection", None)
-    if inner is not None:
-        stream = getattr(inner, "_network_stream", None)
-        if stream is not None:
-            return stream
-    return getattr(connection, "_network_stream", None)
 
 
 def _retry_after(response: httpx.Response) -> float | None:
@@ -172,8 +138,6 @@ class FlowMusicClient:
     ) -> None:
         self._store = store
         self._sleep = sleep
-        self._downloads_lock = threading.Lock()
-        self._active_downloads: set[_ActiveDownload] = set()
         self._http = httpx.Client(
             base_url=API_BASE,
             timeout=httpx.Timeout(30.0, read=60.0),
@@ -182,54 +146,7 @@ class FlowMusicClient:
         )
 
     def close(self) -> None:
-        self.abort_downloads()
         self._http.close()
-
-    def abort_downloads(self) -> None:
-        """Abort all in-flight download streams so stalled sockets wake immediately."""
-        streams: list[Any] = []
-        tokens: set[object] = set()
-        with self._downloads_lock:
-            for active in self._active_downloads:
-                active.aborted = True
-                tokens.add(active.token)
-                if active.stream is not None:
-                    streams.append(active.stream)
-        if tokens:
-            streams.extend(self._pool_download_streams(tokens))
-        seen: set[int] = set()
-        for stream in streams:
-            stream_id = id(stream)
-            if stream_id not in seen:
-                seen.add(stream_id)
-                _shutdown_stream(stream)
-
-    def _pool_download_streams(self, tokens: set[object]) -> list[Any]:
-        """Find underlying network streams for in-flight downloads on reused pool connections."""
-        streams: list[Any] = []
-        transports: list[Any] = [getattr(self._http, "_transport", None)]
-        mounts = getattr(self._http, "_mounts", None)
-        if isinstance(mounts, dict):
-            transports.extend(mounts.values())
-        for transport in transports:
-            pool = getattr(transport, "_pool", None)
-            if pool is None:
-                continue
-            lock = getattr(pool, "_optional_thread_lock", None)
-            requests = getattr(pool, "_requests", None)
-            if lock is None or requests is None:
-                continue
-            with lock:
-                for pool_request in list(requests):
-                    extensions = getattr(pool_request.request, "extensions", None)
-                    if not isinstance(extensions, dict):
-                        continue
-                    if extensions.get(_DOWNLOAD_TOKEN_EXT) not in tokens:
-                        continue
-                    stream = _extract_connection_stream(pool_request.connection)
-                    if stream is not None:
-                        streams.append(stream)
-        return streams
 
     def __enter__(self) -> FlowMusicClient:
         return self
@@ -340,9 +257,8 @@ class FlowMusicClient:
     ) -> int:
         """Save one clip to *destination* and return its size in bytes.
 
-        Setting *cancel* (from another thread) stops the download with
-        :class:`DownloadCancelled`; calling :meth:`abort_downloads` also wakes any
-        download currently blocked on a stalled socket. The partial file is removed.
+        Setting *cancel* stops the download at the next cancellation check with
+        :class:`DownloadCancelled`; the partial file is removed.
         """
         if audio_format not in AUDIO_FORMATS:
             raise ConfigurationError(f"Unknown audio format {audio_format!r}.")
@@ -365,108 +281,47 @@ class FlowMusicClient:
                     raise
             else:
                 if cancel is not None and cancel.is_set():
-                    raise DownloadCancelled(what) from None
+                    raise DownloadCancelled(what)
                 os.replace(partial, destination)
                 return size
             finally:
                 with contextlib.suppress(OSError):
                     partial.unlink()
-            if cancel is not None and cancel.is_set():
-                raise DownloadCancelled(what)
             self._sleep(_RETRY_DELAYS[attempt])
         raise AssertionError("unreachable")
 
     def _download_once(
         self, clip_id: str, audio_format: str, partial: Path, what: str, cancel: threading.Event | None
     ) -> int:
-        token = object()
-        active = _ActiveDownload(token, cancel)
-
-        def is_cancelled() -> bool:
-            if cancel is not None and cancel.is_set():
-                return True
-            with self._downloads_lock:
-                return active.aborted
-
-        def on_trace(event: str, info: dict[str, Any]) -> None:
-            if event in ("connection.connect_tcp.complete", "connection.start_tls.complete"):
-                stream = info.get("return_value")
-                if stream is not None:
-                    with self._downloads_lock:
-                        active.stream = stream
-                        should_abort = active.aborted or (cancel is not None and cancel.is_set())
-                    if should_abort:
-                        _shutdown_stream(stream)
-                        with contextlib.suppress(OSError):
-                            stream.close()
-                        raise DownloadCancelled(what)
-            elif event in ("http11.response_closed.started", "http11.response_closed.complete"):
-                with self._downloads_lock:
-                    active.stream = None
-            elif event in (
-                "connection.connect_tcp.started",
-                "connection.start_tls.started",
-                "http11.send_request_headers.started",
-                "http11.send_request_body.started",
-                "http11.receive_response_headers.started",
-                "http11.receive_response_body.started",
-            ) and is_cancelled():
-                raise DownloadCancelled(what)
-
         size = 0
-        access_token = self._store.access_token()
-        with self._downloads_lock:
-            if cancel is not None and cancel.is_set():
-                raise DownloadCancelled(what)
-            self._active_downloads.add(active)
         try:
             with self._http.stream(
                 "GET",
                 f"/download/audio/{clip_id}",
                 params={"format": audio_format},
-                headers=self._headers(access_token),
+                headers=self._headers(self._store.access_token()),
                 timeout=httpx.Timeout(30.0, read=120.0),
                 follow_redirects=True,
-                extensions={"trace": on_trace, _DOWNLOAD_TOKEN_EXT: token},
             ) as response:
-                stream = response.extensions.get("network_stream")
-                with self._downloads_lock:
-                    if stream is not None:
-                        active.stream = stream
-                    aborted = active.aborted or (cancel is not None and cancel.is_set())
-                if aborted:
-                    raise DownloadCancelled(what)
                 if response.status_code != 200:
                     raise fail_streamed(response, what)
+                if cancel is not None and cancel.is_set():
+                    raise DownloadCancelled(what)
                 kind = response.headers.get("content-type", "").split(";")[0].strip().lower()
                 if kind.startswith("text/") or kind in ("application/json", "application/xml"):
                     raise WireFormatError(f"{what} returned {kind}, not audio.")
                 with open(partial, "wb") as handle:
                     for chunk in response.iter_bytes(65536):
-                        if is_cancelled():
+                        if cancel is not None and cancel.is_set():
                             raise DownloadCancelled(what)
                         handle.write(chunk)
                         size += len(chunk)
-                    if is_cancelled():
-                        raise DownloadCancelled(what)
                     handle.flush()
                     os.fsync(handle.fileno())
         except httpx.TimeoutException as exc:
-            if is_cancelled():
-                raise DownloadCancelled(what) from None
             raise TransportTimeoutError(f"{what} timed out.") from exc
         except httpx.HTTPError as exc:
-            if is_cancelled():
-                raise DownloadCancelled(what) from None
             raise NetworkError(f"{what} failed: {type(exc).__name__}.") from exc
-        except (OSError, ValueError):
-            if is_cancelled():
-                raise DownloadCancelled(what) from None
-            raise
-        finally:
-            with self._downloads_lock:
-                active.stream = None
-                self._active_downloads.discard(active)
         if size == 0:
             raise WireFormatError(f"{what} returned an empty file.")
         return size
