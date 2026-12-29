@@ -421,7 +421,7 @@ class Runner:
         self._cancel = threading.Event()
         self._fatal: GFlowMusicError | None = None
         self._tried_downloads: set[str] = set()
-        self._last_polled: dict[str, float] = {}
+        self._last_polled: dict[int, float] = {}
 
     def _spawn(self, function: Callable[..., Any], *args: Any) -> Future[Any]:
         future = spawn(function, *args)
@@ -765,7 +765,7 @@ class Runner:
                 finally:
                     # A failed early check also counts towards the polling interval.
                     with self._lock:
-                        self._last_polled[op_id] = self._clock()
+                        self._last_polled[id(take)] = self._clock()
                 with self._lock:
                     if take["status"] == TakeStatus.PENDING:
                         self._apply_status(record, take, status)
@@ -1014,11 +1014,11 @@ class Runner:
                 set_take_status(take, TakeStatus.UNKNOWN)  # no operation to ask about; the download decides
         pending = [t for t in record["takes"] if t["status"] == TakeStatus.PENDING]
         # A later take may be due before an earlier one. Check ready takes first.
-        pending.sort(key=lambda t: self._last_polled.get(t["operation_id"], -math.inf))
+        pending.sort(key=lambda t: self._last_polled.get(id(t), -math.inf))
         while pending:
             for take in list(pending):
                 op_id = take["operation_id"]
-                last_ts = self._last_polled.pop(op_id, None)
+                last_ts = self._last_polled.pop(id(take), None)
                 if last_ts is not None:
                     now = self._clock()
                     wait_s = POLL_INTERVAL - (now - last_ts)
