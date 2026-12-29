@@ -1,3 +1,5 @@
+import json
+import os
 import stat
 import threading
 from pathlib import Path
@@ -20,7 +22,7 @@ from gflowmusic_cli.errors import (
     TransportTimeoutError,
     WireFormatError,
 )
-from gflowmusic_cli.runs import Runner, RunRequest, clip_filename, conversation_body
+from gflowmusic_cli.runs import Runner, RunRequest, RunStore, clip_filename, conversation_body
 
 
 def request(tmp_path: Path, **overrides) -> RunRequest:
@@ -824,3 +826,306 @@ def test_lyria4_tool_names_are_collected(runner, fake, tmp_path):
     assert summary["status"] == "ok"
     assert [t["clip_id"] for t in summary["takes"]] == [CLIP_A]
     assert len(summary["files"]) == 1
+
+
+# -- RunStore secondary index cache --------------------------------------------------------
+
+
+def _write_run(directory: Path, run_id: str, **fields) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    record = {
+        "schema": 1,
+        "run_id": run_id,
+        "state": "done",
+        "created_at": "2026-01-01T00:00:00+00:00",
+        "conversation_id": "conv-1",
+        "takes": [{"status": "complete", "clip_id": f"clip-{run_id}", "download": "ok"}],
+    }
+    record.update(fields)
+    path = directory / f"{run_id}.json"
+    path.write_text(json.dumps(record), encoding="utf-8")
+    return path
+
+
+def test_runstore_index_creation_and_reuse(tmp_path, monkeypatch):
+    import gflowmusic_cli.runs as runs_module
+
+    store = RunStore(tmp_path / "runs")
+    for i in range(5):
+        _write_run(
+            store.directory,
+            f"done-{i}",
+            created_at=f"2026-01-01T00:00:0{i}+00:00",
+            conversation_id="conv-main",
+            takes=[{"status": "complete", "clip_id": f"clip-done-{i}", "download": "ok"}],
+        )
+    _write_run(
+        store.directory,
+        "failed-1",
+        state="failed",
+        created_at="2026-01-01T00:00:06+00:00",
+        conversation_id="conv-main",
+        takes=[{"status": "failed", "clip_id": None, "download": "none"}],
+    )
+    _write_run(
+        store.directory,
+        "sub-1",
+        state="submitted",
+        created_at="2026-01-01T00:00:07+00:00",
+        conversation_id="conv-other",
+        takes=[],
+    )
+    _write_run(
+        store.directory,
+        "retry-dl",
+        state="done",
+        created_at="2026-01-01T00:00:08+00:00",
+        conversation_id="conv-other",
+        takes=[{"status": "complete", "clip_id": "clip-retry", "download": "failed"}],
+    )
+
+    seen: list[str] = []
+    real_read_json = runs_module.read_json
+
+    def spy_read_json(path: Path):
+        seen.append(path.name)
+        return real_read_json(path)
+
+    monkeypatch.setattr(runs_module, "read_json", spy_read_json)
+
+    # First call (cold cache): scans all 8 files once each, reuses loaded unfinished dicts.
+    unfinished = store.unfinished()
+    assert [r["run_id"] for r in unfinished] == ["sub-1", "retry-dl"]
+    assert len(seen) == 8
+    index_path = store.directory / ".runs-index"
+    assert index_path.is_file()
+    assert stat.S_IMODE(index_path.stat().st_mode) == 0o600
+    # `.runs-index` does not end with `.json`, so `all()` ignores it.
+    assert len(store.all()) == 8
+
+    # Second unfinished() call (warm cache): only reads the 2 unfinished runs, never completed ones.
+    seen.clear()
+    unfinished_again = store.unfinished()
+    assert [r["run_id"] for r in unfinished_again] == ["sub-1", "retry-dl"]
+    assert sorted(seen) == ["retry-dl.json", "sub-1.json"]
+
+    # Warm latest_clip_for_conversation(): reads zero run files.
+    seen.clear()
+    assert store.latest_clip_for_conversation("conv-main") == "clip-done-4"
+    assert store.latest_clip_for_conversation("conv-other") == "clip-retry"
+    assert store.latest_clip_for_conversation("conv-missing") is None
+    assert seen == []
+
+
+def test_runstore_index_detects_external_add_delete_and_hand_edits(tmp_path, monkeypatch):
+    import gflowmusic_cli.runs as runs_module
+
+    store = RunStore(tmp_path / "runs")
+    p1 = _write_run(
+        store.directory,
+        "run-1",
+        created_at="2026-01-01T00:00:01+00:00",
+        conversation_id="conv-1",
+        takes=[{"status": "complete", "clip_id": "clip-1", "download": "ok"}],
+    )
+    p2 = _write_run(
+        store.directory,
+        "run-2",
+        created_at="2026-01-01T00:00:02+00:00",
+        conversation_id="conv-1",
+        takes=[{"status": "complete", "clip_id": "clip-2", "download": "ok"}],
+    )
+    assert store.unfinished() == []
+    assert store.latest_clip_for_conversation("conv-1") == "clip-2"
+
+    seen: list[str] = []
+    real_read_json = runs_module.read_json
+
+    def spy_read_json(path: Path):
+        seen.append(path.name)
+        return real_read_json(path)
+
+    monkeypatch.setattr(runs_module, "read_json", spy_read_json)
+
+    # 1) Externally added `.json` file (without RunStore.save).
+    p3 = _write_run(
+        store.directory,
+        "run-3",
+        state="submitted",
+        created_at="2026-01-01T00:00:03+00:00",
+        conversation_id="conv-1",
+        takes=[{"status": "complete", "clip_id": "clip-3", "download": "none"}],
+    )
+    assert [r["run_id"] for r in store.unfinished()] == ["run-3"]
+    assert seen == ["run-3.json"]  # unchanged run-1/run-2 were not re-read
+    seen.clear()
+    assert store.latest_clip_for_conversation("conv-1") == "clip-3"
+    assert seen == []
+
+    # 2) Hand-edit `done` -> `submitted` directly on disk.
+    rec1 = json.loads(p1.read_text(encoding="utf-8"))
+    rec1["state"] = "submitted"
+    p1.write_text(json.dumps(rec1), encoding="utf-8")
+    os.utime(p1, ns=(p1.stat().st_atime_ns, p1.stat().st_mtime_ns + 1_000_000))
+    assert [r["run_id"] for r in store.unfinished()] == ["run-1", "run-3"]
+
+    # 3) Hand-edit `done` download `ok` -> `failed` directly on disk.
+    rec2 = json.loads(p2.read_text(encoding="utf-8"))
+    rec2["takes"][0]["download"] = "failed"
+    p2.write_text(json.dumps(rec2), encoding="utf-8")
+    os.utime(p2, ns=(p2.stat().st_atime_ns, p2.stat().st_mtime_ns + 1_000_000))
+    assert [r["run_id"] for r in store.unfinished()] == ["run-1", "run-2", "run-3"]
+
+    # 4) Hand-edit adding a new clip to the newest run in a conversation.
+    rec3 = json.loads(p3.read_text(encoding="utf-8"))
+    rec3["takes"] = [{"status": "complete", "clip_id": "clip-3-new", "download": "ok"}]
+    p3.write_text(json.dumps(rec3), encoding="utf-8")
+    os.utime(p3, ns=(p3.stat().st_atime_ns, p3.stat().st_mtime_ns + 1_000_000))
+    assert store.latest_clip_for_conversation("conv-1") == "clip-3-new"
+
+    # 5) Externally deleted `.json` file.
+    p3.unlink()
+    assert [r["run_id"] for r in store.unfinished()] == ["run-1", "run-2"]
+    assert store.latest_clip_for_conversation("conv-1") == "clip-2"
+    index_data = json.loads((store.directory / ".runs-index").read_text(encoding="utf-8"))
+    assert "run-3.json" not in index_data["entries"]
+
+    # 6) Externally corrupted cached `.json` file is dropped from results and cache.
+    p1.write_text("{corrupt", encoding="utf-8")
+    os.utime(p1, ns=(p1.stat().st_atime_ns, p1.stat().st_mtime_ns + 1_000_000))
+    assert [r["run_id"] for r in store.unfinished()] == ["run-2"]
+    index_data = json.loads((store.directory / ".runs-index").read_text(encoding="utf-8"))
+    assert "run-1.json" not in index_data["entries"]
+    assert "run-2.json" in index_data["entries"]
+
+
+@pytest.mark.parametrize(
+    "bad_index",
+    [
+        "{truncated",
+        "[]",
+        json.dumps({"v": 999, "entries": {}}),
+        json.dumps({"v": 1, "entries": "not-a-dict"}),
+        json.dumps({"v": 1, "entries": {"r1.json": ["malformed"]}}),
+    ],
+)
+def test_runstore_index_recovers_from_corrupt_cache(tmp_path, bad_index):
+    store = RunStore(tmp_path / "runs")
+    _write_run(
+        store.directory,
+        "r1",
+        state="submitted",
+        created_at="2026-01-01T00:00:01+00:00",
+        conversation_id="conv-1",
+        takes=[{"status": "complete", "clip_id": "clip-r1", "download": "none"}],
+    )
+    # Also place a corrupt `.json` run file alongside valid runs: must be ignored cleanly.
+    (store.directory / "corrupt.json").write_text("{broken json", encoding="utf-8")
+    (store.directory / "no-run-id.json").write_text('{"state": "submitted"}', encoding="utf-8")
+
+    index_path = store.directory / ".runs-index"
+    index_path.write_text(bad_index, encoding="utf-8")
+
+    assert [r["run_id"] for r in store.unfinished()] == ["r1"]
+    assert store.latest_clip_for_conversation("conv-1") == "clip-r1"
+
+    rebuilt = json.loads(index_path.read_text(encoding="utf-8"))
+    assert rebuilt["v"] == 1
+    assert list(rebuilt["entries"]) == ["r1.json"]
+
+
+def test_runstore_index_missing_and_read_only_directory(tmp_path):
+    missing = RunStore(tmp_path / "does-not-exist")
+    assert missing.unfinished() == []
+    assert missing.latest_clip_for_conversation("conv-1") is None
+    assert not missing.directory.exists()
+
+    store = RunStore(tmp_path / "ro-runs")
+    _write_run(
+        store.directory,
+        "r1",
+        state="submitted",
+        created_at="2026-01-01T00:00:01+00:00",
+        conversation_id="conv-ro",
+        takes=[{"status": "complete", "clip_id": "clip-ro", "download": "none"}],
+    )
+    os.chmod(store.directory, 0o500)
+    try:
+        assert [r["run_id"] for r in store.unfinished()] == ["r1"]
+        assert store.latest_clip_for_conversation("conv-ro") == "clip-ro"
+        if os.geteuid() != 0:
+            assert not (store.directory / ".runs-index").exists()
+    finally:
+        os.chmod(store.directory, 0o700)
+
+
+def test_runstore_index_ordering_matches_all(tmp_path):
+    store = RunStore(tmp_path / "runs")
+    _write_run(
+        store.directory,
+        "a-same-ts",
+        state="submitted",
+        created_at="2026-01-01T00:00:05+00:00",
+        conversation_id="conv-tie",
+        takes=[
+            {"status": "failed", "clip_id": "bad-clip", "download": "none"},
+            {"status": "unknown", "clip_id": "clip-a", "download": "ok"},
+        ],
+    )
+    _write_run(
+        store.directory,
+        "b-same-ts",
+        state="streamed",
+        created_at="2026-01-01T00:00:05+00:00",
+        conversation_id="conv-tie",
+        takes=[
+            {"status": "complete", "clip_id": "", "download": "ok"},
+            {"status": "complete", "clip_id": "clip-b", "download": "ok"},
+        ],
+    )
+    # Newer run in conv-tie with NO usable clip: latest_clip_for_conversation must skip it.
+    _write_run(
+        store.directory,
+        "c-newer-no-clip",
+        state="done",
+        created_at="2026-01-01T00:00:09+00:00",
+        conversation_id="conv-tie",
+        takes=[{"status": "failed", "clip_id": "nope", "download": "none"}],
+    )
+    # Missing created_at and None created_at edge cases.
+    no_ts_path = store.directory / "d-no-ts.json"
+    no_ts_path.write_text(
+        json.dumps({"run_id": "d-no-ts", "state": "ambiguous", "conversation_id": "conv-none", "takes": []}),
+        encoding="utf-8",
+    )
+    _write_run(
+        store.directory,
+        "e-none-ts",
+        state="submitting",
+        created_at=None,
+        conversation_id="conv-none",
+        takes=[{"status": "complete", "clip_id": "clip-none", "download": "ok"}],
+    )
+
+    all_records = store.all()
+    expected_unfinished = [
+        r
+        for r in all_records
+        if r.get("state") in {"submitting", "ambiguous", "submitted", "streamed"}
+        or (r.get("state") == "done" and any(t.get("download") == "failed" for t in r.get("takes", [])))
+    ]
+
+    def expected_latest(conv_id: str) -> str | None:
+        for record in reversed(all_records):
+            if record.get("conversation_id") != conv_id:
+                continue
+            for take in record.get("takes", []):
+                if take.get("status") in {"complete", "unknown"} and take.get("clip_id"):
+                    return take["clip_id"]
+        return None
+
+    # Compare both cold cache (first call) and warm cache (second call) against `all()`.
+    for _ in range(2):
+        assert store.unfinished() == expected_unfinished
+        for cid in ("conv-tie", "conv-none", "conv-unknown"):
+            assert store.latest_clip_for_conversation(cid) == expected_latest(cid)

@@ -15,8 +15,10 @@ import contextlib
 import fcntl
 import json
 import math
+import os
 import re
 import secrets
+import stat
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -73,6 +75,62 @@ MIN_CREDITS = 10
 
 _RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SLUG = re.compile(r"[^\w]+", re.UNICODE)
+
+_PATHS_READ_JSON = read_json
+_INDEX_NAME = ".runs-index"
+_INDEX_VERSION = 1
+_IFMT_MASK = 0o170000
+_IFREG = stat.S_IFREG
+_DONE_STATE = RunState.DONE.value
+_UNFINISHED_STATE_VALUES = frozenset(state.value for state in UNFINISHED_STATES)
+_USABLE_STATUS_VALUES = frozenset(status.value for status in USABLE)
+_FAILED_DOWNLOAD = TakeDownload.FAILED.value
+
+# Cached per-file metadata tuple stored in `.runs-index`:
+# [mtime_ns, size, ino, run_id, state, created_at, conversation_id, first_usable_clip_id, has_failed_download]
+_IDX_LEN = 9
+
+
+def _read_run_json(directory: Path, name: str, dir_fd: int | None = None) -> Any | None:
+    """Read and parse a run journal directly from bytes; honors monkeypatched ``read_json``."""
+    if read_json is not _PATHS_READ_JSON:
+        return read_json(directory / name)
+    try:
+        if dir_fd is not None:
+            fd = os.open(name, os.O_RDONLY, dir_fd=dir_fd)
+            with os.fdopen(fd, "rb") as handle:
+                return json.loads(handle.read())
+        with open(directory / name, "rb") as handle:
+            return json.loads(handle.read())
+    except FileNotFoundError:
+        return None
+
+
+def _index_entry(st: os.stat_result, record: dict[str, Any]) -> list[Any]:
+    takes = record.get("takes")
+    first_usable_clip_id: str | None = None
+    has_failed_download = False
+    if type(takes) is list:
+        for take in takes:
+            if type(take) is not dict:
+                continue
+            if first_usable_clip_id is None and take.get("status") in _USABLE_STATUS_VALUES:
+                clip_id = take.get("clip_id")
+                if clip_id:
+                    first_usable_clip_id = clip_id
+            if take.get("download") == _FAILED_DOWNLOAD:
+                has_failed_download = True
+    return [
+        st.st_mtime_ns,
+        st.st_size,
+        st.st_ino,
+        record["run_id"],
+        record.get("state"),
+        str(record.get("created_at", "")),
+        record.get("conversation_id"),
+        first_usable_clip_id,
+        has_failed_download,
+    ]
 
 Progress = Callable[[str], None]
 
@@ -269,26 +327,204 @@ class RunStore:
                         records.append(record)
         return sorted(records, key=lambda r: str(r.get("created_at", "")))
 
+    def _load_index(self, dir_fd: int) -> tuple[dict[str, list[Any]], bool]:
+        """Load the rebuildable ``.runs-index`` cache.
+
+        Returns ``(entries, needs_rewrite)``. Missing cache is clean; corrupt or outdated
+        cache is ignored and flagged for rewrite.
+        """
+        try:
+            fd = os.open(_INDEX_NAME, os.O_RDONLY, dir_fd=dir_fd)
+            with os.fdopen(fd, "rb") as handle:
+                raw = json.loads(handle.read())
+        except FileNotFoundError:
+            return {}, False
+        except (ValueError, OSError):
+            return {}, True
+        if type(raw) is not dict or raw.get("v") != _INDEX_VERSION:
+            return {}, True
+        entries = raw.get("entries")
+        if type(entries) is not dict:
+            return {}, True
+        return entries, False
+
+    def _write_index(self, entries: dict[str, list[Any]], dir_fd: int) -> None:
+        """Atomically persist the rebuildable ``.runs-index`` cache (0600, no fsync)."""
+        tmp_name = f"{_INDEX_NAME}.{secrets.token_hex(6)}.tmp"
+        payload = json.dumps(
+            {"v": _INDEX_VERSION, "entries": entries},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        try:
+            fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dir_fd)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(payload)
+                os.replace(tmp_name, _INDEX_NAME, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                raise
+        except OSError:
+            return
+
+    def _scan_runs(
+        self,
+        *,
+        find_unfinished: bool = False,
+        conversation_id: str | None = None,
+    ) -> tuple[list[tuple[str, str]], dict[str, dict[str, Any]], str | None]:
+        """Single-pass stat-validated scan over ``self.directory`` backed by ``.runs-index``.
+
+        Per-run ``*.json`` files remain the sole source of truth: any file whose
+        ``(mtime_ns, size, ino)`` changed since the last scan (or that is missing from
+        ``.runs-index``) is re-read from disk, and deleted files are dropped.
+        """
+        try:
+            dir_fd = os.open(self.directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        except OSError:
+            return [], {}, None
+        try:
+            cached, needs_rewrite = self._load_index(dir_fd)
+            dirty = needs_rewrite
+            hits = 0
+            missed: set[str] | None = None
+            updated: dict[str, list[Any]] = {}
+            matched_unfinished: list[tuple[str, str]] = []
+            add_unfinished = matched_unfinished.append
+            loaded: dict[str, dict[str, Any]] = {}
+            best_created_at: str | None = None
+            best_clip: str | None = None
+
+            cached_get = cached.get
+            ostat = os.stat
+            unfinished_states = _UNFINISHED_STATE_VALUES
+            done_state = _DONE_STATE
+            ifmt_mask = _IFMT_MASK
+            ifreg = _IFREG
+            idx_len = _IDX_LEN
+            _len = len
+            directory = self.directory
+            check_conv = conversation_id is not None
+
+            with os.scandir(dir_fd) as it:
+                for dir_entry in it:
+                    name = dir_entry.name
+                    if name[-5:] != ".json":
+                        continue
+                    try:
+                        st = ostat(name, dir_fd=dir_fd)
+                    except OSError:
+                        continue
+                    entry = cached_get(name)
+                    if entry is not None:
+                        try:
+                            if (
+                                entry[0] == st.st_mtime_ns
+                                and entry[1] == st.st_size
+                                and entry[2] == st.st_ino
+                                and _len(entry) == idx_len
+                            ):
+                                if find_unfinished:
+                                    state = entry[4]
+                                    if state in unfinished_states:
+                                        created_at = entry[5]
+                                        if type(created_at) is not str:
+                                            raise TypeError
+                                        add_unfinished((created_at, name))
+                                    elif state == done_state:
+                                        failed_dl = entry[8]
+                                        if type(failed_dl) is not bool:
+                                            raise TypeError
+                                        if failed_dl:
+                                            created_at = entry[5]
+                                            if type(created_at) is not str:
+                                                raise TypeError
+                                            add_unfinished((created_at, name))
+                                elif check_conv and entry[6] == conversation_id:
+                                    clip_id = entry[7]
+                                    if clip_id:
+                                        created_at = entry[5]
+                                        if type(created_at) is not str:
+                                            raise TypeError
+                                        if best_created_at is None or created_at >= best_created_at:
+                                            best_created_at = created_at
+                                            best_clip = clip_id
+                                hits += 1
+                                continue
+                        except (TypeError, IndexError, KeyError):
+                            pass
+                        if missed is None:
+                            missed = {name}
+                        else:
+                            missed.add(name)
+
+                    if (st.st_mode & ifmt_mask) != ifreg:
+                        continue
+                    try:
+                        record = _read_run_json(directory, name, dir_fd)
+                    except (ValueError, OSError):
+                        continue
+                    if type(record) is not dict or "run_id" not in record:
+                        continue
+                    entry = _index_entry(st, record)
+                    updated[name] = entry
+                    dirty = True
+                    if find_unfinished:
+                        state = entry[4]
+                        if state in unfinished_states or (state == done_state and entry[8]):
+                            add_unfinished((entry[5], name))
+                            loaded[name] = record
+                    elif check_conv and entry[6] == conversation_id:
+                        clip_id = entry[7]
+                        if clip_id:
+                            created_at = entry[5]
+                            if best_created_at is None or created_at >= best_created_at:
+                                best_created_at = created_at
+                                best_clip = clip_id
+
+            if dirty or hits != _len(cached):
+                with contextlib.suppress(OSError):
+                    if cached and hits:
+                        new_entries: dict[str, list[Any]] = {}
+                        with os.scandir(self.directory) as it:
+                            for dir_entry in it:
+                                name = dir_entry.name
+                                if name in cached and (missed is None or name not in missed):
+                                    new_entries[name] = cached[name]
+                        if updated:
+                            new_entries.update(updated)
+                    else:
+                        new_entries = updated
+                    self._write_index(new_entries, dir_fd)
+
+            return matched_unfinished, loaded, best_clip
+        except OSError:
+            return [], {}, None
+        finally:
+            os.close(dir_fd)
+
     def unfinished(self) -> list[dict[str, Any]]:
-        return [
-            r
-            for r in self.all()
-            if r.get("state") in UNFINISHED_STATES
-            or (
-                r.get("state") == RunState.DONE
-                and any(t.get("download") == TakeDownload.FAILED for t in r.get("takes", []))
-            )
-        ]
+        matched, loaded, _ = self._scan_runs(find_unfinished=True)
+        matched.sort(key=lambda item: item[0])
+        records: list[dict[str, Any]] = []
+        directory = self.directory
+        for _created_at, name in matched:
+            record = loaded.get(name)
+            if record is not None:
+                records.append(record)
+                continue
+            with contextlib.suppress(ValueError, OSError):
+                record = _read_run_json(directory, name)
+                if isinstance(record, dict) and "run_id" in record:
+                    records.append(record)
+        return records
 
     def latest_clip_for_conversation(self, conversation_id: str) -> str | None:
         """The first usable clip of the newest local run in *conversation_id*."""
-        for record in reversed(self.all()):
-            if record.get("conversation_id") != conversation_id:
-                continue
-            for take in record.get("takes", []):
-                if take.get("status") in USABLE and take.get("clip_id"):
-                    return take["clip_id"]
-        return None
+        _, _, best_clip = self._scan_runs(conversation_id=conversation_id)
+        return best_clip
 
 
 def run_brief(record: dict[str, Any]) -> dict[str, Any]:
