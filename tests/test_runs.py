@@ -824,3 +824,209 @@ def test_lyria4_tool_names_are_collected(runner, fake, tmp_path):
     assert summary["status"] == "ok"
     assert [t["clip_id"] for t in summary["takes"]] == [CLIP_A]
     assert len(summary["files"]) == 1
+
+
+def test_multipart_text_parts_order_and_persistence_on_completion_and_reconnect(
+    runner, fake, runs, tmp_path, monkeypatch
+):
+    # Out-of-order text parts materialize in numeric index order without saving on every part.
+    fake.streams = [
+        sse(
+            ("conversation_id", {"id": "conv-text"}),
+            part(3, "text", content="Third"),
+            part(1, "text", content="First"),
+            part(2, "text", content="Second"),
+            ("complete", {}),
+            ("final", {}),
+        )
+    ]
+    main_thread = threading.current_thread()
+    real_save = runs.save
+    saved_states: list[tuple[str, str | None]] = []
+
+    def spy_save(record):
+        if threading.current_thread() is main_thread:
+            saved_states.append((record["state"], record.get("producer_text")))
+        real_save(record)
+
+    monkeypatch.setattr(runs, "save", spy_save)
+    summary = runner.start(request(tmp_path))
+    assert summary["status"] == "needs_input"
+    assert summary["producer_text"] == "First\n\nSecond\n\nThird"
+    assert runs.load(summary["run_id"])["producer_text"] == "First\n\nSecond\n\nThird"
+    # Only submitting, submitted, conversation_id, and needs_input (no per-part or duplicate loop-end saves).
+    assert saved_states == [
+        ("submitting", None),
+        ("submitted", None),
+        ("submitted", None),
+        ("needs_input", "First\n\nSecond\n\nThird"),
+    ]
+
+    # Mid-stream drop persists accumulated ordered producer_text on reconnect and after final completion.
+    saved_states.clear()
+    head = sse(
+        ("conversation_id", {"id": "conv-reconnect"}),
+        part(2, "text", content="Second"),
+        part(1, "text", content="First"),
+    )
+    tail = (
+        "id: 4-0\nevent: part\ndata: "
+        + sse(part(3, "text", content="Third")).split("data: ")[1].split("\n")[0]
+        + "\n\nid: 5-0\nevent: complete\ndata: {}\n\nid: 6-0\nevent: final\ndata: {}\n\n"
+    )
+    fake.streams = [head, tail]
+    summary2 = runner.start(request(tmp_path))
+    assert summary2["producer_text"] == "First\n\nSecond\n\nThird"
+    assert runs.load(summary2["run_id"])["producer_text"] == "First\n\nSecond\n\nThird"
+    # Reconnect save flushed the two parts already received before the drop.
+    assert ("submitted", "First\n\nSecond") in saved_states
+
+
+def test_multipart_text_persisted_on_unrecoverable_stream_error(runner, fake, runs, tmp_path):
+    def drop_after_text(_request):
+        def body():
+            yield sse(
+                ("conversation_id", {"id": "conv-err"}),
+                part(2, "text", content="Second"),
+                part(1, "text", content="First"),
+            ).encode()
+            raise httpx.ReadError("reset", request=_request)
+
+        return httpx.Response(200, content=body(), headers={"content-type": "text/event-stream"})
+
+    fake.overrides[("GET", "/__api/messages/job-1/stream")] = drop_after_text
+    with pytest.raises(NetworkError) as info:
+        runner.start(request(tmp_path))
+    record = runs.load(info.value.run_id)
+    assert record["state"] == "submitted"
+    assert record["producer_text"] == "First\n\nSecond"
+
+
+def test_replayed_takes_on_reconnect_avoid_duplicates_and_extra_saves(
+    runner, fake, runs, tmp_path, monkeypatch
+):
+    head = sse(("conversation_id", {"id": "conv-dup"}), song_return(1, OP_A, CLIP_A))
+    take_a_data = head.split("data: ")[2].split("\n")[0]
+    take_b_data = sse(song_return(2, OP_B, CLIP_B)).split("data: ")[1].split("\n")[0]
+    tail = (
+        f"id: 2-0\nevent: part\ndata: {take_a_data}\n\n"
+        f"id: 3-0\nevent: part\ndata: {take_a_data}\n\n"
+        f"id: 4-0\nevent: part\ndata: {take_b_data}\n\n"
+        "id: 5-0\nevent: complete\ndata: {}\n\n"
+        "id: 6-0\nevent: final\ndata: {}\n\n"
+    )
+    fake.streams = [head, tail]
+    main_thread = threading.current_thread()
+    real_save = runs.save
+    submitted_take_counts: list[int] = []
+
+    def spy_save(record):
+        if threading.current_thread() is main_thread and record["state"] == "submitted":
+            submitted_take_counts.append(len(record["takes"]))
+        real_save(record)
+
+    monkeypatch.setattr(runs, "save", spy_save)
+    summary = runner.start(request(tmp_path, download=False))
+    assert [t["clip_id"] for t in summary["takes"]] == [CLIP_A, CLIP_B]
+    # submitted saves: initial job_id (0), conversation_id (0), take A added (1),
+    # reconnect save after head EOF (1), take B added (2). Replayed take A triggers 0 extra saves.
+    assert submitted_take_counts == [0, 0, 1, 1, 2]
+
+
+def test_ignored_sse_events_skip_json_parsing_while_malformed_part_raises(
+    runner, fake, tmp_path, monkeypatch
+):
+    from gflowmusic_cli.sse import SSEEvent
+
+    raw_stream = (
+        "id: 1-0\nevent: begin\ndata: {not-valid-json\n\n"
+        'id: 2-0\nevent: conversation_id\ndata: {"id": "conv-ignore"}\n\n'
+        "id: 3-0\nevent: suggestion\ndata: not json at all " + ("x" * 2048) + "\n\n"
+        "id: 4-0\nevent: part\ndata: "
+        + sse(part(1, "text", content="Hello!")).split("data: ")[1].split("\n")[0]
+        + "\n\n"
+        'id: 5-0\nevent: generated-title\ndata: {"title": "Ignored Events Test"}\n\n'
+        "id: 6-0\nevent: complete\ndata: {broken\n\n"
+        "id: 7-0\nevent: final\ndata: [broken\n\n"
+    )
+    fake.streams = [raw_stream]
+
+    parsed_events: list[str] = []
+    real_json = SSEEvent.json
+
+    def spy_json(self):
+        parsed_events.append(self.event)
+        return real_json(self)
+
+    monkeypatch.setattr(SSEEvent, "json", spy_json)
+    summary = runner.start(request(tmp_path))
+    assert summary["status"] == "needs_input"
+    assert summary["producer_text"] == "Hello!"
+    assert summary["conversation_title"] == "Ignored Events Test"
+    assert parsed_events == ["conversation_id", "part", "generated-title"]
+
+    # Malformed `part` events still raise WireFormatError.
+    fake.streams = [
+        'id: 1-0\nevent: conversation_id\ndata: {"id": "conv-bad"}\n\n'
+        "id: 2-0\nevent: part\ndata: {broken-part-json\n\n"
+    ]
+    with pytest.raises(WireFormatError):
+        runner.start(request(tmp_path))
+
+
+def test_noop_song_tool_call_skips_save_while_new_take_and_warning_save_immediately(
+    runner, fake, runs, tmp_path, monkeypatch
+):
+    call_1 = part(1, "tool-call", tool_name="audio__create_song", args={"lyrics_id": "lyr-1"})
+    call_2 = part(2, "tool-call", tool_name="audio__create_song", args={"lyrics_id": "lyr-1"})
+    fake.streams = [
+        sse(
+            ("conversation_id", {"id": "conv-calls"}),
+            call_1,
+            call_2,
+            song_return(3, OP_A, CLIP_A),
+            ("complete", {}),
+            ("final", {}),
+        )
+    ]
+    main_thread = threading.current_thread()
+    real_save = runs.save
+    submitted_snapshots: list[tuple[str | None, int, int]] = []
+
+    def spy_save(record):
+        if threading.current_thread() is main_thread and record["state"] == "submitted":
+            submitted_snapshots.append(
+                (record.get("conversation_id"), len(record["takes"]), len(record["warnings"]))
+            )
+        real_save(record)
+
+    monkeypatch.setattr(runs, "save", spy_save)
+    summary = runner.start(request(tmp_path, instrumental=False, download=False))
+    assert summary["status"] == "ok"
+    # Only initial SUBMITTED, conversation_id, and the new take (no saves for the 2 no-op tool-calls).
+    assert submitted_snapshots == [
+        (None, 0, 0),
+        ("conv-calls", 0, 0),
+        ("conv-calls", 1, 0),
+    ]
+
+    # With instrumental=True, the first warning triggers an immediate save; the duplicate warning does not.
+    submitted_snapshots.clear()
+    fake.streams = [
+        sse(
+            ("conversation_id", {"id": "conv-inst"}),
+            call_1,
+            call_2,
+            song_return(3, OP_B, CLIP_B),
+            ("complete", {}),
+            ("final", {}),
+        )
+    ]
+    summary2 = runner.start(request(tmp_path, instrumental=True, download=False))
+    assert len(summary2["warnings"]) == 1
+    assert submitted_snapshots == [
+        (None, 0, 0),
+        ("conv-inst", 0, 0),
+        ("conv-inst", 0, 1),
+        ("conv-inst", 1, 1),
+    ]
