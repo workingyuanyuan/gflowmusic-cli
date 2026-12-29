@@ -851,12 +851,12 @@ def test_fatal_take_wakes_wait_with_a_pending_sibling(runner, monkeypatch, early
     def forbidden(*_args, **_kwargs):
         raise fatal
 
-    def spawn_take(function, record, take):
+    def spawn_take(function, record, take, cancel):
         if take is takes[0]:
             return pending
         future = Future()
         try:
-            result = function(record, take)
+            result = function(record, take, cancel)
         except ForbiddenError as exc:
             future.set_exception(exc)
         else:
@@ -903,3 +903,19 @@ def test_lyria4_tool_names_are_collected(runner, fake, tmp_path):
     assert summary["status"] == "ok"
     assert [t["clip_id"] for t in summary["takes"]] == [CLIP_A]
     assert len(summary["files"]) == 1
+
+
+def test_cancelled_status_cannot_update_a_resumed_run(runner, monkeypatch):
+    cancelled = runner._cancel
+    take = {"status": TakeStatus.PENDING, "operation_id": OP_A, "clip_id": CLIP_A, "index": 1}
+
+    def late_status(_op):
+        cancelled.set()
+        runner._cancel = threading.Event()
+        return {"status": "complete", "clip_id": CLIP_A}
+
+    monkeypatch.setattr(runner._client, "song_status", late_status)
+    monkeypatch.setattr(runner, "_save", lambda record: pytest.fail("stale save"))
+    monkeypatch.setattr(runner, "_download_take", lambda *args: pytest.fail("stale download"))
+    runner._early_take({"takes": [take]}, take, cancelled)
+    assert take["status"] == TakeStatus.PENDING and not runner._cancel.is_set()

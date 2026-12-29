@@ -738,7 +738,7 @@ class Runner:
         for take in record["takes"]:
             key = id(take)
             if key not in self._early and take["status"] == TakeStatus.PENDING:
-                self._early[key] = self._spawn(self._early_take, record, take)
+                self._early[key] = self._spawn(self._early_take, record, take, self._cancel)
 
     def _drain(self) -> None:
         """Wait for the early workers; an account-level error they met ends the run here."""
@@ -759,7 +759,7 @@ class Runner:
         if self._fatal is not None:
             raise self._fatal
 
-    def _early_take(self, record: dict[str, Any], take: dict[str, Any]) -> None:
+    def _early_take(self, record: dict[str, Any], take: dict[str, Any], cancel: threading.Event) -> None:
         """Check one take as soon as it is announced, and download it if it is ready.
 
         No sleeping and no deadline here: a take that is still generating is left to the
@@ -767,23 +767,23 @@ class Runner:
         pass too, which reports them as it always has.
         """
         try:
-            if self._cancel.is_set():
+            if cancel.is_set():
                 return
             if take.get("operation_id"):
                 status = self._client.song_status(take["operation_id"])
                 with self._lock:
-                    if take["status"] == TakeStatus.PENDING:
+                    if not cancel.is_set() and take["status"] == TakeStatus.PENDING:
                         self._apply_status(record, take, status)
             elif take["status"] == TakeStatus.PENDING:
                 with self._lock:
                     set_take_status(take, TakeStatus.UNKNOWN)
             if take["status"] in USABLE and take.get("clip_id") and self._wants_early_download(record, take):
-                self._download_take(record, take)
+                self._download_take(record, take, cancel)
         except FATAL_ERRORS as exc:
             with self._lock:
-                if self._fatal is None:
+                if cancel is self._cancel and self._fatal is None:
                     self._fatal = exc
-            self._cancel.set()
+            cancel.set()
             raise
 
     @staticmethod
@@ -1086,15 +1086,15 @@ class Runner:
             if take not in chosen and take["download"] == TakeDownload.NONE:
                 set_take_download(take, TakeDownload.SKIPPED)
         todo = [t for t in chosen if t["clip_id"] not in self._tried_downloads]
-        futures = [self._spawn(self._download_take, record, take) for take in todo]
+        futures = [self._spawn(self._download_take, record, take, self._cancel) for take in todo]
         self._wait_for_takes(futures)
         for future in futures:
             future.result()  # an account-level error ends the run; the others are on the take
 
-    def _download_take(self, record: dict[str, Any], take: dict[str, Any]) -> None:
+    def _download_take(self, record: dict[str, Any], take: dict[str, Any], cancel: threading.Event) -> None:
         """Download one take and record the outcome on it. Safe to run in a worker thread."""
         with self._lock:
-            if self._cancel.is_set() or take["clip_id"] in self._tried_downloads:
+            if cancel.is_set() or take["clip_id"] in self._tried_downloads:
                 return
             self._tried_downloads.add(take["clip_id"])
         audio_format = record["audio_format"]
@@ -1106,9 +1106,9 @@ class Runner:
         name = clip_filename(take.get("title"), take["clip_id"], audio_format)
         destination = Path(record["out_dir"]) / name
         try:
-            size = self._client.download(take["clip_id"], audio_format, destination, cancel=self._cancel)
+            size = self._client.download(take["clip_id"], audio_format, destination, cancel=cancel)
         except FATAL_ERRORS:
-            self._cancel.set()
+            cancel.set()
             raise
         except DownloadCancelled:
             return  # the run is being abandoned; the take keeps its last journaled state
@@ -1134,4 +1134,6 @@ class Runner:
                 set_take_download(take, TakeDownload.OK)
                 take.pop("download_error", None)
                 self._progress(f"take {take['index']}: saved {destination}")
-        self._save(record)
+        with self._lock:
+            if not cancel.is_set():
+                self._save(record)
