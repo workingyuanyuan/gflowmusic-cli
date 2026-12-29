@@ -829,13 +829,13 @@ def test_lyria4_tool_names_are_collected(runner, fake, tmp_path):
 def test_multipart_text_parts_order_and_persistence_on_completion_and_reconnect(
     runner, fake, runs, tmp_path, monkeypatch
 ):
-    # Out-of-order text parts materialize in numeric index order without saving on every part.
     fake.streams = [
         sse(
             ("conversation_id", {"id": "conv-text"}),
-            part(3, "text", content="Third"),
+            part(3, "text", content="Draft"),
             part(1, "text", content="First"),
             part(2, "text", content="Second"),
+            part(3, "text", content="Third"),
             ("complete", {}),
             ("final", {}),
         )
@@ -854,11 +854,14 @@ def test_multipart_text_parts_order_and_persistence_on_completion_and_reconnect(
     assert summary["status"] == "needs_input"
     assert summary["producer_text"] == "First\n\nSecond\n\nThird"
     assert runs.load(summary["run_id"])["producer_text"] == "First\n\nSecond\n\nThird"
-    # Only submitting, submitted, conversation_id, and needs_input (no per-part or duplicate loop-end saves).
     assert saved_states == [
         ("submitting", None),
         ("submitted", None),
         ("submitted", None),
+        ("submitted", "Draft"),
+        ("submitted", "First\n\nDraft"),
+        ("submitted", "First\n\nSecond\n\nDraft"),
+        ("submitted", "First\n\nSecond\n\nThird"),
         ("needs_input", "First\n\nSecond\n\nThird"),
     ]
 
@@ -878,8 +881,7 @@ def test_multipart_text_parts_order_and_persistence_on_completion_and_reconnect(
     summary2 = runner.start(request(tmp_path))
     assert summary2["producer_text"] == "First\n\nSecond\n\nThird"
     assert runs.load(summary2["run_id"])["producer_text"] == "First\n\nSecond\n\nThird"
-    # Reconnect save flushed the two parts already received before the drop.
-    assert ("submitted", "First\n\nSecond") in saved_states
+    assert saved_states.count(("submitted", "First\n\nSecond")) == 2  # part and reconnect
 
 
 def test_multipart_text_persisted_on_unrecoverable_stream_error(runner, fake, runs, tmp_path):
@@ -902,35 +904,98 @@ def test_multipart_text_persisted_on_unrecoverable_stream_error(runner, fake, ru
     assert record["producer_text"] == "First\n\nSecond"
 
 
-def test_replayed_takes_on_reconnect_avoid_duplicates_and_extra_saves(
-    runner, fake, runs, tmp_path, monkeypatch
+@pytest.mark.parametrize("event_count", [2, 3, 4])
+def test_hard_stop_before_stream_ends_keeps_parts_when_resume_gets_404(
+    runner, fake, runs, tmp_path, event_count
 ):
-    head = sse(("conversation_id", {"id": "conv-dup"}), song_return(1, OP_A, CLIP_A))
-    take_a_data = head.split("data: ")[2].split("\n")[0]
-    take_b_data = sse(song_return(2, OP_B, CLIP_B)).split("data: ")[1].split("\n")[0]
-    tail = (
-        f"id: 2-0\nevent: part\ndata: {take_a_data}\n\n"
-        f"id: 3-0\nevent: part\ndata: {take_a_data}\n\n"
-        f"id: 4-0\nevent: part\ndata: {take_b_data}\n\n"
-        "id: 5-0\nevent: complete\ndata: {}\n\n"
-        "id: 6-0\nevent: final\ndata: {}\n\n"
+    class HardStop(BaseException):
+        """Bypass the runner's error and Ctrl-C saves."""
+
+    events = (
+        ("conversation_id", {"id": "conv-stop"}),
+        part(1, "tool-return", tool_name="audio__create_song", content={"status": "error"}),
+        part(2, "text", content="Shall I try again?"),
+        part(3, "tool-return", tool_name="lyrics__create", content={"lyrics": "A paper boat"}),
     )
-    fake.streams = [head, tail]
+
+    def stopped(_request):
+        def body():
+            yield sse(*events[:event_count]).encode()
+            raise HardStop
+
+        return httpx.Response(200, content=body(), headers={"content-type": "text/event-stream"})
+
+    route = ("GET", "/__api/messages/job-1/stream")
+    fake.overrides[route] = stopped
+    with pytest.raises(HardStop):
+        runner.start(request(tmp_path, run_id="hard-stop"))
+    record = runs.load("hard-stop")
+    assert record["state"] == "submitted"
+    assert record["last_event_id"] == f"{event_count - 1}-0"
+    assert record["failed_calls"] == ['{"status": "error"}']
+    assert record.get("producer_text") == ("Shall I try again?" if event_count >= 3 else None)
+    assert (record.get("lyrics") or {}).get("lyrics") == ("A paper boat" if event_count == 4 else None)
+
+    fake.overrides[route] = _gone
+    summary = runner.resume("hard-stop")
+    assert (summary["status"], summary["charged"], summary["next_action"]) == (
+        "partial",
+        "maybe",
+        "reconcile",
+    )
+    assert summary["producer_text"] == record.get("producer_text")
+    assert summary["lyrics"] == record.get("lyrics")
+    assert runs.load("hard-stop")["failed_calls"] == record["failed_calls"]
+    assert fake.submits == 1
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_replayed_parts_after_reconnect_or_ctrl_c_skip_duplicate_saves(
+    runner, client, fake, runs, tmp_path, monkeypatch, interrupt
+):
+    text = part(1, "text", content="Here are two takes.")
+    lyrics = part(2, "tool-return", tool_name="lyrics__create", content={"lyrics": "A paper boat"})
+    take_a = song_return(3, OP_A, CLIP_A)
+    failed = part(4, "tool-return", tool_name="audio__create_song", content={"status": "error"})
+    head = (("conversation_id", {"id": "conv-replay"}), text, lyrics, take_a, failed)
+    tail = (*head, text, lyrics, take_a, failed, song_return(5, OP_B, CLIP_B), ("final", {}))
+    fake.streams = [sse(*head), sse(*tail)]
+    if interrupt:
+        real_stream = client.stream_events
+
+        def interrupt_first_stream(job_id, cursor, **kwargs):
+            yield from real_stream(job_id, cursor, **kwargs)
+            if cursor == "0":
+                raise KeyboardInterrupt
+
+        monkeypatch.setattr(client, "stream_events", interrupt_first_stream)
+
     main_thread = threading.current_thread()
     real_save = runs.save
-    submitted_take_counts: list[int] = []
+    saved_cursors = []
 
     def spy_save(record):
         if threading.current_thread() is main_thread and record["state"] == "submitted":
-            submitted_take_counts.append(len(record["takes"]))
+            saved_cursors.append(record.get("last_event_id"))
         real_save(record)
 
     monkeypatch.setattr(runs, "save", spy_save)
-    summary = runner.start(request(tmp_path, download=False))
+    if interrupt:
+        with pytest.raises(InterruptedRunError) as info:
+            runner.start(request(tmp_path, download=False))
+        error = info.value
+        assert (error.charged, error.retryable) == ("yes", False)
+        assert "Do not submit again." in error.hint
+        summary = runner.resume(error.run_id)
+    else:
+        summary = runner.start(request(tmp_path, download=False))
+
+    assert fake.stream_cursors == ["0", "5-0"] and fake.submits == 1
     assert [t["clip_id"] for t in summary["takes"]] == [CLIP_A, CLIP_B]
-    # submitted saves: initial job_id (0), conversation_id (0), take A added (1),
-    # reconnect save after head EOF (1), take B added (2). Replayed take A triggers 0 extra saves.
-    assert submitted_take_counts == [0, 0, 1, 1, 2]
+    assert summary["producer_text"] == "Here are two takes."
+    assert summary["lyrics"]["lyrics"] == "A paper boat"
+    assert runs.load(summary["run_id"])["failed_calls"] == ['{"status": "error"}']
+    assert saved_cursors == [None, None, "1-0", "2-0", "3-0", "4-0", "5-0", "9-0"]
 
 
 def test_ignored_sse_events_skip_json_parsing_while_malformed_part_raises(

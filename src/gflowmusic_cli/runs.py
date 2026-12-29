@@ -422,28 +422,14 @@ class Runner:
         self._fatal: GFlowMusicError | None = None
         self._tried_downloads: set[str] = set()
         self._launched_upto = 0
-        self._seen_ops: set[str] = set()
-        self._seen_clips: set[str] = set()
-        self._texts_dirty = False
 
     def _spawn(self, function: Callable[..., Any], *args: Any) -> Future[Any]:
         future = spawn(function, *args)
         self._workers.append(future)
         return future
 
-    def _flush_texts(self, record: dict[str, Any]) -> None:
-        """Materialize ordered ``producer_text`` from ``record['texts']`` when dirty."""
-        if not self._texts_dirty:
-            return
-        texts = record.get("texts")
-        if isinstance(texts, dict):
-            ordered = sorted(texts.items(), key=lambda item: _number(item[0]) or 0)
-            record["producer_text"] = "\n\n".join(str(text) for _, text in ordered if text)
-        self._texts_dirty = False
-
     def _save(self, record: dict[str, Any]) -> None:
         with self._lock:
-            self._flush_texts(record)
             self._runs.save(record)
 
     # -- entry points --------------------------------------------------------------------
@@ -692,9 +678,6 @@ class Runner:
         self._tried_downloads = set()
         self._workers = []
         self._launched_upto = 0
-        self._seen_ops = {t["operation_id"] for t in record["takes"] if t.get("operation_id")}
-        self._seen_clips = {t["clip_id"] for t in record["takes"] if t.get("clip_id")}
-        self._texts_dirty = False
         try:
             if record["state"] == RunState.SUBMITTED:
                 self._stream(record, deadline, resumed=resumed)
@@ -877,7 +860,6 @@ class Runner:
             self._sleep(2.0 * failures)
 
         with self._lock:
-            self._flush_texts(record)
             if record["takes"]:
                 set_run_state(record, RunState.STREAMED)
             elif record.get("takes_unconfirmed"):
@@ -964,14 +946,22 @@ class Runner:
             self._progress("the Producer is writing lyrics")
         elif kind == "tool-return" and tool in LYRICS_TOOLS:
             content = _as_dict(part.get("content"))
-            record["lyrics"] = {k: content.get(k) for k in ("title", "lyrics", "sound_prompt", "lyrics_id")}
+            lyrics = {k: content.get(k) for k in ("title", "lyrics", "sound_prompt", "lyrics_id")}
+            if record.get("lyrics") != lyrics:
+                record["lyrics"] = lyrics
+                self._save(record)
         elif kind == "tool-return" and tool in SONG_TOOLS:
             if self._add_takes(record, _as_dict(part.get("content")), part.get("content")):
                 self._save(record)
         elif kind == "text":
-            texts = record.setdefault("texts", {})
-            texts[str(data.get("index"))] = part.get("content")
-            self._texts_dirty = True
+            texts = record.get("texts", {})
+            index, content = str(data.get("index")), part.get("content")
+            if index in texts and texts[index] == content:
+                return
+            texts = {**texts, index: content}
+            ordered = sorted(texts.items(), key=lambda item: _number(item[0]) or 0)
+            record.update(texts=texts, producer_text="\n\n".join(str(text) for _, text in ordered if text))
+            self._save(record)
 
     def _add_takes(self, record: dict[str, Any], content: dict[str, Any], raw: Any) -> bool:
         takes: list[dict[str, Any]] = record["takes"]
@@ -985,14 +975,12 @@ class Runner:
             if not operation_id and not clip_id:
                 continue
             known = True
-            if (operation_id and operation_id in self._seen_ops) or (
-                clip_id and clip_id in self._seen_clips
+            if any(
+                (operation_id and t.get("operation_id") == operation_id)
+                or (clip_id and t.get("clip_id") == clip_id)
+                for t in takes
             ):
                 continue  # a replayed event after a reconnect
-            if operation_id:
-                self._seen_ops.add(operation_id)
-            if clip_id:
-                self._seen_clips.add(clip_id)
             takes.append(
                 {
                     "index": len(takes) + 1,
@@ -1046,8 +1034,6 @@ class Runner:
                 # The clip id from the stream wins: for an A/B pair the status of operation B
                 # has been seen to report variant A's clip id (live, 2026-12-10).
                 take["clip_id"] = take.get("clip_id") or status.get("clip_id")
-                if take["clip_id"]:
-                    self._seen_clips.add(take["clip_id"])
                 set_take_status(take, TakeStatus.COMPLETE)
                 self._progress(f"take {take['index']} is ready")
             elif outcome == "complete":
