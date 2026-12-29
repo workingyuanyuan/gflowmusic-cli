@@ -22,7 +22,8 @@ from typing import Any
 
 import httpx
 
-from gflowmusic_cli import USER_AGENT
+from gflowmusic_cli import AUDIO_FORMATS, USER_AGENT
+from gflowmusic_cli import DEFAULT_MODEL as DEFAULT_MODEL
 from gflowmusic_cli.auth import SITE_URL, SessionStore
 from gflowmusic_cli.errors import (
     AmbiguousSubmitError,
@@ -41,8 +42,6 @@ from gflowmusic_cli.errors import (
 from gflowmusic_cli.sse import SSEEvent, decode_sse
 
 API_BASE = f"{SITE_URL}/__api"
-AUDIO_FORMATS = ("mp3", "m4a", "wav")
-DEFAULT_MODEL = "Lyria 3.5"
 
 _RETRY_STATUSES = frozenset({502, 503, 504})
 _RETRY_DELAYS = (1.0, 3.0)

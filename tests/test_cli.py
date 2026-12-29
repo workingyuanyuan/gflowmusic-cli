@@ -1,4 +1,8 @@
 import json
+import os
+import subprocess
+import sys
+import time
 
 import httpx
 import pytest
@@ -280,6 +284,92 @@ def test_unreadable_text_files_are_usage_errors(invoke, fake, tmp_path):
     assert code == 2 and "UTF-8" in stderr and fake.requests == []
     code, _, stderr = invoke("gen", "--prompt-file", "lyrics.txt")
     assert code == 2 and fake.requests == []
+
+
+@pytest.mark.parametrize(
+    ("args", "forbidden_modules"),
+    [
+        (
+            ("--help",),
+            (
+                "httpx",
+                "websockets",
+                "gflowmusic_cli.auth",
+                "gflowmusic_cli.client",
+                "gflowmusic_cli.runs",
+                "gflowmusic_cli.states",
+            ),
+        ),
+        (
+            ("auth", "status", "--offline"),
+            ("httpx", "websockets", "gflowmusic_cli.client", "gflowmusic_cli.runs"),
+        ),
+        (
+            ("resume",),
+            ("httpx", "websockets", "gflowmusic_cli.client"),
+        ),
+    ],
+)
+def test_offline_and_help_commands_do_not_import_network_stack(tmp_path, args, forbidden_modules):
+    home = tmp_path / "home"
+    config = home / "config"
+    runs_dir = home / "state" / "runs"
+    config.mkdir(parents=True)
+    runs_dir.mkdir(parents=True)
+    (config / "session.json").write_text(
+        json.dumps(
+            {
+                "access_token": "tok",
+                "refresh_token": "ref",
+                "expires_at": int(time.time()) + 3600,
+                "user_id": "user-1",
+                "email": "spare@example.com",
+            }
+        )
+    )
+    (runs_dir / "r1.json").write_text(
+        json.dumps(
+            {
+                "run_id": "r1",
+                "state": "submitted",
+                "kind": "gen",
+                "created_at": "2026-12-01T00:00:00+00:00",
+                "prompt": "paper boat",
+                "takes": [],
+            }
+        )
+    )
+    env = {**os.environ, "GFLOWMUSIC_HOME": str(home)}
+    env.pop("GFLOWMUSIC_DEBUG", None)
+    probe = (
+        "import json, sys\n"
+        "from gflowmusic_cli.cli import cli\n"
+        "forbidden = json.loads(sys.argv[1])\n"
+        "try:\n"
+        "    cli.main(args=sys.argv[2:], prog_name='gflowmusic', standalone_mode=True)\n"
+        "except SystemExit as exc:\n"
+        "    exit_code = exc.code if isinstance(exc.code, int) else 1\n"
+        "else:\n"
+        "    exit_code = 0\n"
+        "loaded = [name for name in forbidden if name in sys.modules]\n"
+        "assert not loaded, f'unexpectedly imported: {loaded}'\n"
+        "sys.exit(exit_code)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe, json.dumps(list(forbidden_modules)), *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+    if args == ("auth", "status", "--offline"):
+        payload = json.loads(proc.stdout)
+        assert payload["status"] == "ok" and payload["verified"] is False
+    elif args == ("resume",):
+        payload = json.loads(proc.stdout)
+        assert payload["status"] == "ok" and [r["run_id"] for r in payload["runs"]] == ["r1"]
+
 
 
 def test_status_wait_clamps_sleep_to_deadline(invoke, fake, monkeypatch):

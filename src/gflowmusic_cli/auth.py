@@ -16,9 +16,7 @@ import time
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
-
-import httpx
+from typing import TYPE_CHECKING, Any
 
 from gflowmusic_cli import USER_AGENT
 from gflowmusic_cli.errors import (
@@ -30,6 +28,9 @@ from gflowmusic_cli.errors import (
     WireFormatError,
 )
 from gflowmusic_cli.paths import config_dir, ensure_private_dir, read_json, write_private_json
+
+if TYPE_CHECKING:
+    import httpx
 
 SITE_URL = "https://www.flowmusic.app"
 SUPABASE_URL = "https://sb.flowmusic.app"
@@ -201,6 +202,8 @@ class SessionStore:
             return renewed.access_token
 
     def _http(self) -> httpx.Client:
+        import httpx
+
         return httpx.Client(
             timeout=httpx.Timeout(30.0),
             headers={"User-Agent": USER_AGENT},
@@ -222,6 +225,8 @@ class SessionStore:
         return response
 
     def _post_refresh(self, http: httpx.Client, anon: str, refresh_token: str) -> httpx.Response:
+        import httpx
+
         request = http.build_request(
             "POST",
             f"{SUPABASE_URL}/auth/v1/token",
@@ -279,6 +284,8 @@ class SessionStore:
         return key
 
     def _scrape_anon_key(self, http: httpx.Client) -> str:
+        import httpx
+
         try:
             refused = "The Flow Music site refused the request."
             home = self._send(http, http.build_request("GET", f"{SITE_URL}/"), refused, redirects=True)
