@@ -927,8 +927,10 @@ def test_stream_reconnect_does_not_sleep_past_deadline(client, fake, runs, tmp_p
     del fake.overrides[("GET", "/__api/messages/job-1/stream")]
     fake.streams = [sse(("conversation_id", {"id": "c"}))]
     started = time.monotonic()
-    with pytest.raises(NetworkError):
+    with pytest.raises(TransportTimeoutError) as info:
         Runner(client, runs).start(request(tmp_path, timeout=0.5))
+    assert (info.value.exit_code, info.value.next_action, info.value.charged) == (44, "wait", "maybe")
+    assert info.value.retryable is False
     assert time.monotonic() - started < 0.5
     assert fake.count("GET", "/stream") == 2
 
@@ -981,7 +983,7 @@ def test_poll_does_not_sleep_when_early_take_was_older_than_poll_interval(client
     def delayed_stream(_req: httpx.Request) -> httpx.Response:
         def body():
             yield first.encode()
-            checked.wait(5)
+            assert checked.wait(5)
             now[0] += POLL_INTERVAL + 1.0  # stream stayed open longer than POLL_INTERVAL
             yield rest.encode()
 
@@ -989,18 +991,41 @@ def test_poll_does_not_sleep_when_early_take_was_older_than_poll_interval(client
 
     fake.overrides[("GET", "/__api/messages/job-1/stream")] = delayed_stream
     fake.op_status[OP_A] = [{"status": "running"}, {"status": "complete"}]
-    real_handle = fake.handle
+    main = threading.current_thread()
 
-    def notify_handle(req: httpx.Request) -> httpx.Response:
-        resp = real_handle(req)
-        if req.url.path.endswith(f"/audio-create-song-status/{OP_A}"):
-            checked.set()
-        return resp
+    def clock():
+        current = now[0]
+        if threading.current_thread() is not main:
+            checked.set()  # advance simulated time only after the poll timestamp was sampled
+        return current
 
-    local_client = FlowMusicClient(
-        client._store, transport=httpx.MockTransport(notify_handle), sleep=lambda _s: None
-    )
-    summary = Runner(local_client, runs, sleep=fake_sleep, clock=lambda: now[0]).start(request(tmp_path))
+    summary = Runner(client, runs, sleep=fake_sleep, clock=clock).start(request(tmp_path))
     assert summary["status"] == "ok"
     assert sleeps == []
     assert fake.count("GET", OP_A) == 2
+
+
+@pytest.mark.parametrize("empty", [True, False])
+def test_stream_failure_before_deadline_keeps_reconcile(client, fake, runs, tmp_path, empty):
+    def fail(req):
+        if empty:
+            return httpx.Response(200, text="", headers={"content-type": "text/event-stream"})
+        raise httpx.ReadTimeout("reset", request=req)
+
+    fake.overrides[("GET", "/__api/messages/job-1/stream")] = fail
+    with pytest.raises(NetworkError if empty else TransportTimeoutError) as info:
+        Runner(client, runs, clock=lambda: 0).start(request(tmp_path, timeout=1))
+    error = info.value
+    assert error.exit_code == (42 if empty else 44)
+    assert (error.next_action, error.retryable, error.charged) == ("reconcile", False, "maybe")
+    assert fake.count("GET", "/stream") == fake.submits == 1
+
+
+def test_poll_checks_due_take_before_later_deadline(runner, fake, monkeypatch):
+    monkeypatch.setattr(runner, "_clock", lambda: 5.0)
+    runner._last_polled = {OP_A: 5.0, OP_B: 3.0}
+    takes = [{"operation_id": op, "status": "pending"} for op in (OP_A, OP_B)]
+    fake.op_status[OP_B] = [{"status": "running"}]
+    with pytest.raises(TransportTimeoutError):
+        runner._poll({"takes": takes}, deadline=6.0)
+    assert fake.count("GET", OP_B) == 1 and fake.count("GET", OP_A) == 0

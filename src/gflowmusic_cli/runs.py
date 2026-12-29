@@ -760,10 +760,15 @@ class Runner:
                 return
             if take.get("operation_id"):
                 op_id = take["operation_id"]
-                status = self._client.song_status(op_id)
-                with self._lock:
-                    if take["status"] == TakeStatus.PENDING and not self._apply_status(record, take, status):
+                try:
+                    status = self._client.song_status(op_id)
+                finally:
+                    # A failed early check also counts towards the polling interval.
+                    with self._lock:
                         self._last_polled[op_id] = self._clock()
+                with self._lock:
+                    if take["status"] == TakeStatus.PENDING:
+                        self._apply_status(record, take, status)
             elif take["status"] == TakeStatus.PENDING:
                 with self._lock:
                     set_take_status(take, TakeStatus.UNKNOWN)
@@ -843,9 +848,9 @@ class Runner:
                 self._save(record)
                 failures += 1
                 delay = 2.0 * failures
-                past_deadline = self._clock() + delay > deadline
-                if failures > MAX_STREAM_RECONNECTS or past_deadline:
-                    if isinstance(exc, TransportTimeoutError) and past_deadline:
+                now = self._clock()
+                if failures > MAX_STREAM_RECONNECTS or now + delay >= deadline:
+                    if isinstance(exc, TransportTimeoutError) and now >= deadline:
                         exc.next_action = "wait"
                     raise
                 self._progress(f"progress stream dropped; reconnecting ({failures}/{MAX_STREAM_RECONNECTS})")
@@ -861,7 +866,12 @@ class Runner:
                 break
             failures += 1
             delay = 2.0 * failures
-            if failures > MAX_STREAM_RECONNECTS or self._clock() + delay > deadline:
+            if failures > MAX_STREAM_RECONNECTS or self._clock() + delay >= deadline:
+                # Distinguish a productive stream cut short by our budget from an empty EOF.
+                if failures <= MAX_STREAM_RECONNECTS and (record.get("last_event_id") or "0") != cursor:
+                    raise TransportTimeoutError(
+                        "Too little time remains to continue the Producer stream.", next_action="wait"
+                    )
                 raise NetworkError("The progress stream ended before the Producer finished.")
             self._sleep(delay)
 
@@ -1003,18 +1013,8 @@ class Runner:
             if take["status"] == TakeStatus.PENDING and not take.get("operation_id"):
                 set_take_status(take, TakeStatus.UNKNOWN)  # no operation to ask about; the download decides
         pending = [t for t in record["takes"] if t["status"] == TakeStatus.PENDING]
-        if pending and all(t["operation_id"] in self._last_polled for t in pending):
-            now = self._clock()
-            waits = [POLL_INTERVAL - (now - self._last_polled[t["operation_id"]]) for t in pending]
-            if min(waits) > 0:
-                wait_s = max(waits)
-                if now + wait_s > deadline:
-                    raise TransportTimeoutError(
-                        f"{len(pending)} take(s) were still generating when the time limit passed.",
-                        next_action="wait",
-                    )
-                self._sleep(wait_s)
-                self._last_polled.clear()
+        # A later take may be due before an earlier one. Check ready takes first.
+        pending.sort(key=lambda t: self._last_polled.get(t["operation_id"], -math.inf))
         while pending:
             for take in list(pending):
                 op_id = take["operation_id"]
