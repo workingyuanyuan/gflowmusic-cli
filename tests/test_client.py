@@ -1,8 +1,12 @@
+import http.server
+import threading
+import time
+
 import httpx
 import pytest
 from conftest import ACCESS, CLIP_A, OP_A, jwt
 
-from gflowmusic_cli.client import token_is_accepted
+from gflowmusic_cli.client import _STREAM_READ_TIMEOUT, FlowMusicClient, token_is_accepted
 from gflowmusic_cli.errors import (
     AmbiguousSubmitError,
     ConfigurationError,
@@ -13,6 +17,10 @@ from gflowmusic_cli.errors import (
     TransportTimeoutError,
     WireFormatError,
 )
+
+# Capture the real transport method before conftest's autouse fixture replaces it;
+# local-only tests wrap it with an explicit 127.0.0.1 host guard.
+_REAL_HTTP_HANDLE_REQUEST = httpx.HTTPTransport.handle_request
 
 
 def test_requests_carry_bearer_and_a_named_user_agent(client, fake):
@@ -268,3 +276,74 @@ def test_token_is_accepted(fake):
     fake.overrides[("GET", "/__api/billing/credits")] = stalled(403)
     with pytest.raises(ForbiddenError):
         token_is_accepted("anything", transport=fake.transport)
+
+
+def test_stream_events_clamps_timeout_extension(client, fake):
+    list(client.stream_events("job-1"))
+    assert fake.requests[-1].extensions["timeout"] == {
+        "connect": 30.0,
+        "read": _STREAM_READ_TIMEOUT,
+        "write": 30.0,
+        "pool": 30.0,
+    }
+
+    list(client.stream_events("job-1", read_timeout=5.0))
+    assert fake.requests[-1].extensions["timeout"] == {
+        "connect": 5.0,
+        "read": 5.0,
+        "write": 5.0,
+        "pool": 5.0,
+    }
+
+    list(client.stream_events("job-1", read_timeout=0.01))
+    assert fake.requests[-1].extensions["timeout"] == {
+        "connect": 0.1,
+        "read": 0.1,
+        "write": 0.1,
+        "pool": 0.1,
+    }
+
+    list(client.stream_events("job-1", read_timeout=500.0))
+    assert fake.requests[-1].extensions["timeout"] == {
+        "connect": 30.0,
+        "read": _STREAM_READ_TIMEOUT,
+        "write": 30.0,
+        "pool": 30.0,
+    }
+
+
+def test_stream_events_respects_read_timeout_on_silent_server(store):
+    stop = threading.Event()
+
+    class SilentSSEHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.flush()
+            stop.wait(10.0)
+
+        def log_message(self, *_args):
+            pass
+
+    class LocalOnlyTransport(httpx.HTTPTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            assert request.url.host == "127.0.0.1"
+            return _REAL_HTTP_HANDLE_REQUEST(self, request)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SilentSSEHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with FlowMusicClient(store, transport=LocalOnlyTransport(), sleep=lambda _s: None) as real_client:
+            real_client._http.base_url = httpx.URL(f"http://127.0.0.1:{port}/__api")
+            started = time.monotonic()
+            with pytest.raises(TransportTimeoutError):
+                list(real_client.stream_events("job-silent", read_timeout=0.35))
+            elapsed = time.monotonic() - started
+            assert elapsed < 1.0
+    finally:
+        stop.set()
+        server.shutdown()
+        server.server_close()

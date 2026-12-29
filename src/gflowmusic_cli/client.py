@@ -359,16 +359,24 @@ class FlowMusicClient:
 
     # -- progress stream -----------------------------------------------------------------
 
-    def stream_events(self, job_id: str, last_id: str = "0") -> Iterator[SSEEvent]:
+    def stream_events(
+        self, job_id: str, last_id: str = "0", *, read_timeout: float | None = None
+    ) -> Iterator[SSEEvent]:
         """Yield the job's server-sent events, starting after *last_id*."""
         what = f"stream {job_id}"
+        read = (
+            _STREAM_READ_TIMEOUT
+            if read_timeout is None
+            else min(_STREAM_READ_TIMEOUT, max(0.1, read_timeout))
+        )
+        timeout = httpx.Timeout(min(30.0, read), read=read)
         try:
             with self._http.stream(
                 "GET",
                 f"/messages/{job_id}/stream",
                 params={"last_id": last_id, "tool_progress": "true"},
                 headers={**self._headers(self._store.access_token()), "accept": "text/event-stream"},
-                timeout=httpx.Timeout(30.0, read=_STREAM_READ_TIMEOUT),
+                timeout=timeout,
             ) as response:
                 if response.status_code != 200:
                     raise fail_streamed(response, what)

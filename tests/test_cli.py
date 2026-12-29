@@ -280,3 +280,24 @@ def test_unreadable_text_files_are_usage_errors(invoke, fake, tmp_path):
     assert code == 2 and "UTF-8" in stderr and fake.requests == []
     code, _, stderr = invoke("gen", "--prompt-file", "lyrics.txt")
     assert code == 2 and fake.requests == []
+
+
+def test_status_wait_clamps_sleep_to_deadline(invoke, fake, monkeypatch):
+    now = [0.0]
+    sleeps: list[float] = []
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(cli_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(cli_module.time, "sleep", fake_sleep)
+    fake.op_status[OP_A] = [{"status": "running"}]
+
+    code, stdout, _ = invoke("status", OP_A, "--wait", "--timeout", "5")
+    error = json.loads(stdout)["error"]
+    assert code == 44 and error["next_action"] == "wait" and error["retryable"] is False
+    # At t=0 and t=2 sleeping 2s stays <= 5s; at t=4 sleeping 2s would overshoot 5s.
+    assert sleeps == [2.0, 2.0]
+    assert now[0] == 4.0
+    assert fake.count("GET", OP_A) == 3

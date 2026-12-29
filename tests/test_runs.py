@@ -1,11 +1,15 @@
+import http.server
+import json
 import stat
 import threading
+import time
 from pathlib import Path
 
 import httpx
 import pytest
 from conftest import CLIP_A, CLIP_B, CONVERSATION, OP_A, OP_B, part, song_return, sse
 
+from gflowmusic_cli.client import FlowMusicClient
 from gflowmusic_cli.errors import (
     AmbiguousSubmitError,
     ConfigurationError,
@@ -20,7 +24,9 @@ from gflowmusic_cli.errors import (
     TransportTimeoutError,
     WireFormatError,
 )
-from gflowmusic_cli.runs import Runner, RunRequest, clip_filename, conversation_body
+from gflowmusic_cli.runs import POLL_INTERVAL, Runner, RunRequest, clip_filename, conversation_body
+
+_REAL_HTTP_HANDLE_REQUEST = httpx.HTTPTransport.handle_request
 
 
 def request(tmp_path: Path, **overrides) -> RunRequest:
@@ -824,3 +830,177 @@ def test_lyria4_tool_names_are_collected(runner, fake, tmp_path):
     assert summary["status"] == "ok"
     assert [t["clip_id"] for t in summary["takes"]] == [CLIP_A]
     assert len(summary["files"]) == 1
+
+
+def test_silent_sse_stream_respects_short_timeout(store, runs, tmp_path):
+    stop = threading.Event()
+    stream_hits = 0
+
+    class SilentFlowServer(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            nonlocal stream_hits
+            if self.path == "/__api/billing/credits":
+                body = json.dumps({"data": {"credits_remaining": 9000, "tokens_remaining": 0}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path.startswith("/__api/messages/job-silent/stream"):
+                stream_hits += 1
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.flush()
+                stop.wait(10.0)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            body = json.dumps({"job_id": "job-silent"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    class LocalOnlyTransport(httpx.HTTPTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            assert request.url.host == "127.0.0.1"
+            return _REAL_HTTP_HANDLE_REQUEST(self, request)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SilentFlowServer)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with FlowMusicClient(store, transport=LocalOnlyTransport(), sleep=lambda _s: None) as real_client:
+            real_client._http.base_url = httpx.URL(f"http://127.0.0.1:{port}/__api")
+            started = time.monotonic()
+            with pytest.raises(TransportTimeoutError) as info:
+                Runner(real_client, runs).start(request(tmp_path, timeout=0.4))
+            elapsed = time.monotonic() - started
+            assert elapsed < 1.0
+            assert info.value.next_action == "wait"
+            assert info.value.charged == "maybe"
+            assert info.value.retryable is False
+            assert stream_hits == 1
+    finally:
+        stop.set()
+        server.shutdown()
+        server.server_close()
+
+
+def test_poll_does_not_overshoot_deadline(client, fake, runs, tmp_path):
+    fake.op_status[OP_A] = [{"status": "running"}]
+    started = time.monotonic()
+    with pytest.raises(TransportTimeoutError) as info:
+        Runner(client, runs).start(request(tmp_path, timeout=0.5))
+    elapsed = time.monotonic() - started
+    assert elapsed <= 0.6
+    assert (info.value.exit_code, info.value.next_action, info.value.charged) == (44, "wait", "yes")
+    assert info.value.retryable is False
+    # Checked once in _early_take; never polled again faster than POLL_INTERVAL.
+    assert fake.count("GET", OP_A) == 1
+
+
+def test_stream_reconnect_does_not_sleep_past_deadline(client, fake, runs, tmp_path):
+    def drop(req):
+        raise httpx.ReadError("reset", request=req)
+
+    fake.overrides[("GET", "/__api/messages/job-1/stream")] = drop
+    started = time.monotonic()
+    with pytest.raises(NetworkError) as info:
+        Runner(client, runs).start(request(tmp_path, timeout=0.5))
+    assert time.monotonic() - started < 0.5
+    assert info.value.next_action == "reconcile" and info.value.retryable is False
+    assert fake.count("GET", "/stream") == 1
+
+    # Premature EOF with a short deadline also raises immediately without sleeping past deadline.
+    del fake.overrides[("GET", "/__api/messages/job-1/stream")]
+    fake.streams = [sse(("conversation_id", {"id": "c"}))]
+    started = time.monotonic()
+    with pytest.raises(NetworkError):
+        Runner(client, runs).start(request(tmp_path, timeout=0.5))
+    assert time.monotonic() - started < 0.5
+    assert fake.count("GET", "/stream") == 2
+
+
+def test_early_take_to_poll_deduplicates_immediate_repoll(client, fake, runs, tmp_path):
+    now = [0.0]
+    sleeps: list[float] = []
+    poll_times: dict[str, list[float]] = {OP_A: [], OP_B: []}
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    fake.op_status[OP_A] = [{"status": "running"}, {"status": "complete"}]
+    fake.op_status[OP_B] = [{"status": "running"}, {"status": "complete"}]
+
+    real_handle = fake.handle
+
+    def recording_handle(req: httpx.Request) -> httpx.Response:
+        for op in (OP_A, OP_B):
+            if req.url.path.endswith(f"/audio-create-song-status/{op}"):
+                poll_times[op].append(now[0])
+        return real_handle(req)
+
+    local_client = FlowMusicClient(
+        client._store, transport=httpx.MockTransport(recording_handle), sleep=lambda _s: None
+    )
+    summary = Runner(local_client, runs, sleep=fake_sleep, clock=lambda: now[0]).start(request(tmp_path))
+    assert summary["status"] == "ok"
+    # Both takes were checked in _early_take; _poll waited POLL_INTERVAL once before polling them again.
+    assert len(sleeps) == 1
+    assert sleeps[0] == pytest.approx(POLL_INTERVAL, abs=0.05)
+    assert len(poll_times[OP_A]) == 2 and len(poll_times[OP_B]) == 2
+    assert poll_times[OP_A][1] - poll_times[OP_A][0] >= POLL_INTERVAL - 0.05
+    assert poll_times[OP_B][1] - poll_times[OP_B][0] >= POLL_INTERVAL - 0.05
+
+
+def test_poll_does_not_sleep_when_early_take_was_older_than_poll_interval(client, fake, runs, tmp_path):
+    now = [0.0]
+    sleeps: list[float] = []
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    checked = threading.Event()
+    first = sse(("conversation_id", {"id": "conv-1"}), song_return(1, OP_A, CLIP_A))
+    rest = "id: 9-0\nevent: complete\ndata: {}\n\nid: 10-0\nevent: final\ndata: {}\n\n"
+
+    def delayed_stream(_req: httpx.Request) -> httpx.Response:
+        def body():
+            yield first.encode()
+            checked.wait(5)
+            now[0] += POLL_INTERVAL + 1.0  # stream stayed open longer than POLL_INTERVAL
+            yield rest.encode()
+
+        return httpx.Response(200, content=body(), headers={"content-type": "text/event-stream"})
+
+    fake.overrides[("GET", "/__api/messages/job-1/stream")] = delayed_stream
+    fake.op_status[OP_A] = [{"status": "running"}, {"status": "complete"}]
+    real_handle = fake.handle
+
+    def notify_handle(req: httpx.Request) -> httpx.Response:
+        resp = real_handle(req)
+        if req.url.path.endswith(f"/audio-create-song-status/{OP_A}"):
+            checked.set()
+        return resp
+
+    local_client = FlowMusicClient(
+        client._store, transport=httpx.MockTransport(notify_handle), sleep=lambda _s: None
+    )
+    summary = Runner(local_client, runs, sleep=fake_sleep, clock=lambda: now[0]).start(request(tmp_path))
+    assert summary["status"] == "ok"
+    assert sleeps == []
+    assert fake.count("GET", OP_A) == 2
