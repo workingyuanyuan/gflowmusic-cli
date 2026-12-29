@@ -760,12 +760,13 @@ class Runner:
                 return
             if take.get("operation_id"):
                 op_id = take["operation_id"]
+                polled = self._last_polled
                 try:
                     status = self._client.song_status(op_id)
                 finally:
                     # A failed early check also counts towards the polling interval.
                     with self._lock:
-                        self._last_polled[id(take)] = self._clock()
+                        polled[id(take)] = self._clock()
                 with self._lock:
                     if take["status"] == TakeStatus.PENDING:
                         self._apply_status(record, take, status)

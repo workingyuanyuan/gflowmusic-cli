@@ -349,14 +349,15 @@ def test_stream_events_respects_read_timeout_on_silent_server(store):
         server.server_close()
 
 
-def test_stream_deadline_applies_to_heartbeats(client, fake, monkeypatch):
+@pytest.mark.parametrize("chunk", [b": heartbeat\n\n", b"no newline"])
+def test_stream_deadline_applies_to_heartbeats(client, fake, monkeypatch, chunk):
     now = [0.0]
     monkeypatch.setattr(time, "monotonic", lambda: now[0])
 
     def heartbeat():
         for _ in range(10):
             now[0] += 0.25
-            yield b": heartbeat\n\n"
+            yield chunk
 
     fake.overrides[("GET", "/__api/messages/job-1/stream")] = lambda req: httpx.Response(
         200, content=heartbeat(), headers={"content-type": "text/event-stream"}

@@ -372,11 +372,10 @@ class FlowMusicClient:
         timeout = httpx.Timeout(min(30.0, read), read=read)
         deadline = None if read_timeout is None else time.monotonic() + read_timeout
 
-        def lines(response: httpx.Response) -> Iterator[str]:
-            # Comments and partial events reset HTTPX's per-read timeout without
-            # yielding an event to the runner. Check the budget between lines too.
-            for line in response.iter_lines():
-                yield line
+        def chunks(response: httpx.Response) -> Iterator[bytes]:
+            # A stream can keep the read timeout alive without ever completing a line.
+            for chunk in response.iter_bytes():
+                yield chunk
                 if deadline is not None and time.monotonic() >= deadline:
                     raise TransportTimeoutError(f"{what} reached the time limit.", next_action="wait")
 
@@ -390,7 +389,11 @@ class FlowMusicClient:
             ) as response:
                 if response.status_code != 200:
                     raise fail_streamed(response, what)
-                yield from decode_sse(lines(response))
+                # Use HTTPX's incremental decoder for split UTF-8 and CRLF boundaries.
+                text = httpx.Response(
+                    200, content=chunks(response), default_encoding=response.encoding or "utf-8"
+                )
+                yield from decode_sse(text.iter_lines())
         except httpx.TimeoutException as exc:
             raise TransportTimeoutError(f"{what} went silent.") from exc
         except httpx.HTTPError as exc:
