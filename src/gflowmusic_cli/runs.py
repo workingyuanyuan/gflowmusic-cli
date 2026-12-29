@@ -731,7 +731,14 @@ class Runner:
         self._workers = []
         if workers:
             self._cancel.set()
-            wait(workers, timeout=STOP_GRACE)
+            try:
+                wait(workers, timeout=STOP_GRACE)
+            finally:
+                # Accept status replies during cleanup, then retire this run's workers
+                # under the same lock they use to apply and journal their replies.
+                with self._lock:
+                    self._cancel = threading.Event()
+                    self._cancel.set()
 
     def _launch(self, record: dict[str, Any]) -> None:
         """Start the early worker of every take that has none yet."""
@@ -772,7 +779,7 @@ class Runner:
             if take.get("operation_id"):
                 status = self._client.song_status(take["operation_id"])
                 with self._lock:
-                    if not cancel.is_set() and take["status"] == TakeStatus.PENDING:
+                    if cancel is self._cancel and take["status"] == TakeStatus.PENDING:
                         self._apply_status(record, take, status)
             elif take["status"] == TakeStatus.PENDING:
                 with self._lock:
